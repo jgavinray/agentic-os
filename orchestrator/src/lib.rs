@@ -154,6 +154,7 @@ pub mod orchestration_policy_posture_types;
 pub mod orchestration_policy_store;
 pub mod orchestration_policy_tool_types;
 pub mod orchestration_policy_types;
+pub mod prompt_intervention_record;
 pub mod prompt_intervention_taxonomy;
 pub mod proxy_support;
 pub mod qdrant;
