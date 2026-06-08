@@ -8,7 +8,6 @@ mod parse_common;
 mod types;
 
 pub(super) use types::{
-    BackfillOptions, ExtractFeaturesOptions, HarnessFeedbackOptions,
-    PromptInterventionBackfillOptions, PromptInterventionReportOptions,
-    RequestClassificationOptions, RequestClassificationReportOptions,
+    BackfillOptions, ExtractFeaturesOptions, HarnessFeedbackOptions, RequestClassificationOptions,
+    RequestClassificationReportOptions,
 };
