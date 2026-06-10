@@ -76,6 +76,7 @@ mod tests {
 
     mod auth;
     mod context;
+    mod discovery_abort;
     mod policy;
     mod reasoning;
     mod request_preparation;

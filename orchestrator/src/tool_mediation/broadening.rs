@@ -43,8 +43,15 @@ const IMPLEMENT_SURFACE: &[PolicyCap] = &[
 ];
 
 /// Capabilities to retain when restricting for a discovery stall.
-/// Only file-edit and validation survive; everything else is removed.
-const RESTRICT_SURFACE: &[PolicyCap] = &[PolicyCap::FileEdit, PolicyCap::Validation];
+/// Only file-edit, validation, and shell-read survive. Shell-read is needed
+/// so that validation commands (cargo test, cargo check, etc.) can execute
+/// through the Bash/Shell tool when it is exposed as ShellRead. All file
+/// discovery capabilities (read, search, list) are removed.
+const RESTRICT_SURFACE: &[PolicyCap] = &[
+    PolicyCap::FileEdit,
+    PolicyCap::Validation,
+    PolicyCap::ShellRead,
+];
 
 /// Scan the request's assistant messages for edit and validation tool use.
 pub fn trajectory_tool_evidence(req: &Value) -> TrajectoryToolEvidence {
@@ -116,8 +123,10 @@ pub fn broaden_policy_for_observed_edits(
 /// Narrow the policy when a discovery stall is detected.
 ///
 /// Removes read, search, and list capabilities from the policy's allowed set,
-/// keeping only file-edit and validation. Never re-adds anything; calling it
-/// multiple times is idempotent. Returns true when any capability was removed.
+/// keeping only file-edit, validation, and shell-read. Shell-read is retained
+/// so validation commands can execute through the shell. Never re-adds anything;
+/// calling it multiple times is idempotent. Returns true when any capability was
+/// removed.
 pub fn restrict_policy_for_discovery_stall(policy: &mut OrchestrationPolicy) -> bool {
     let mut narrowed = false;
     policy.allowed_tools.retain(|cap| {
@@ -318,9 +327,9 @@ mod tests {
     }
 
     #[test]
-    fn restrict_removes_read_capabilities_but_keeps_edit_and_validation() {
-        // An implement-capable policy has read/search/list + edit + validation.
-        // After restricting, only edit and validation remain.
+    fn restrict_removes_read_capabilities_but_keeps_edit_validation_and_shell_read() {
+        // An implement-capable policy has read/search/list + edit + validation + shell-read.
+        // After restricting, only edit, validation, and shell-read remain.
         let mut policy = policy_for(RequestIntent::Implement, vec![RequestRisk::None]);
 
         // Verify the policy has read capabilities before restricting.
@@ -333,7 +342,7 @@ mod tests {
         let narrowed = restrict_policy_for_discovery_stall(&mut policy);
         assert!(narrowed, "at least one capability should have been removed");
 
-        // Edit and validation must survive.
+        // Edit, validation, and shell-read must survive.
         assert!(
             policy.allowed_tools.contains(&PolicyCap::FileEdit),
             "FileEdit must survive restriction"
@@ -341,6 +350,10 @@ mod tests {
         assert!(
             policy.allowed_tools.contains(&PolicyCap::Validation),
             "Validation must survive restriction"
+        );
+        assert!(
+            policy.allowed_tools.contains(&PolicyCap::ShellRead),
+            "ShellRead must survive restriction to allow validation commands"
         );
 
         // Read/search/list must be gone.
@@ -351,10 +364,6 @@ mod tests {
         assert!(
             !policy.allowed_tools.contains(&PolicyCap::FileRead),
             "FileRead must be removed"
-        );
-        assert!(
-            !policy.allowed_tools.contains(&PolicyCap::ShellRead),
-            "ShellRead must be removed"
         );
         assert!(
             !policy.allowed_tools.contains(&PolicyCap::GitRead),
@@ -385,8 +394,32 @@ mod tests {
             "allowed_tools must be identical after second call"
         );
 
-        // Edit and validation still present.
+        // Edit, validation, and shell-read still present.
         assert!(policy.allowed_tools.contains(&PolicyCap::FileEdit));
         assert!(policy.allowed_tools.contains(&PolicyCap::Validation));
+        assert!(policy.allowed_tools.contains(&PolicyCap::ShellRead));
+    }
+
+    #[test]
+    fn restricted_policy_retains_validation_shell_capability() {
+        // When Bash is exposed through ShellRead, the restricted surface must
+        // keep ShellRead so validation commands (cargo test, cargo check) can
+        // still execute. ShellMutation must not survive — only the read path.
+        let mut policy = policy_for(RequestIntent::Implement, vec![RequestRisk::None]);
+
+        restrict_policy_for_discovery_stall(&mut policy);
+
+        assert!(
+            policy.allowed_tools.contains(&PolicyCap::ShellRead),
+            "ShellRead must survive so validation commands can execute"
+        );
+        assert!(
+            !policy.allowed_tools.contains(&PolicyCap::ShellMutation),
+            "ShellMutation must be removed — only validation shell survives"
+        );
+        assert!(
+            policy.allowed_tools.contains(&PolicyCap::Validation),
+            "Validation must survive alongside ShellRead"
+        );
     }
 }

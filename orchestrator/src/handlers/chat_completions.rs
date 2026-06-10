@@ -12,7 +12,7 @@ use crate::handlers_openai_dispatch::handle_openai_non_streaming;
 use crate::handlers_request::HandlerRequestScope;
 use crate::handlers_request_preparation::prepare_openai_litellm_request;
 use crate::handlers_streaming::handle_streaming;
-use crate::handlers_trajectory::{begin_and_persist_request, find_or_create_capture_session};
+use crate::handlers_trajectory::{find_or_create_capture_session, persist_then_check_abort};
 use crate::local_reasoning::local_reasoning_selection;
 use crate::proxy_support::{
     baseline_arm_selection, extract_user_content_openai, litellm_route, merge_request_metadata,
@@ -162,23 +162,6 @@ pub async fn chat_completions(
     }
     let discovery_stage =
         crate::tool_mediation::discovery_gate_stage(&trajectory_evidence, &request_policy);
-    if discovery_stage == crate::tool_mediation::DiscoveryGateStage::Abort {
-        tracing::warn!(
-            endpoint = "chat/completions",
-            turns = trajectory_evidence.exploration_turns,
-            "discovery stall abort"
-        );
-        let body = serde_json::json!({
-            "error": {
-                "type": "discovery_stall_abort",
-                "message": format!(
-                    "trajectory stalled in discovery after {} turns without an edit; aborted",
-                    trajectory_evidence.exploration_turns
-                ),
-            }
-        });
-        return (StatusCode::CONFLICT, axum::Json(body)).into_response();
-    }
     if discovery_stage == crate::tool_mediation::DiscoveryGateStage::Restrict
         && crate::tool_mediation::restrict_policy_for_discovery_stall(&mut request_policy)
     {
@@ -264,19 +247,60 @@ pub async fn chat_completions(
         prompt_intervention_metadata,
         baseline_metadata,
     ]);
-    let (trajectory, request_event_id) = begin_and_persist_request(
+    let (trajectory, request_event_id) = match persist_then_check_abort(
         &state,
         session_id.as_deref(),
         &repo,
         &user_content,
         request_metadata.clone(),
+        discovery_stage,
+        trajectory_evidence.exploration_turns,
     )
-    .await;
+    .await
+    {
+        Ok(result) => result,
+        Err(abort) => {
+            tracing::warn!(
+                endpoint = "chat/completions",
+                turns = abort.exploration_turns,
+                "discovery stall abort"
+            );
+            let body = serde_json::json!({
+                "error": {
+                    "type": "discovery_stall_abort",
+                    "message": format!(
+                        "trajectory stalled in discovery after {} turns without an edit; aborted",
+                        abort.exploration_turns
+                    ),
+                }
+            });
+            return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+        }
+    };
     if state.trajectory_turn_cap > 0 {
-        if let (Some(trajectory), Some(pool)) = (trajectory, state.capture_pool.as_ref()) {
-            let used = crate::tool_mediation::turns_used(pool, trajectory.trajectory_id)
-                .await
-                .unwrap_or(0); // budget check is best-effort; DB failure must not block
+        if let Some(trajectory) = trajectory {
+            let used = match crate::tool_mediation::turns_used(
+                &state.pool,
+                trajectory.trajectory_id,
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::error!(
+                        trajectory_id = %trajectory.trajectory_id,
+                        error = %e,
+                        "failed to query trajectory turns; refusing to proxy"
+                    );
+                    let body = serde_json::json!({
+                        "error": {
+                            "type": "internal_orchestration_error",
+                            "message": "failed to check trajectory budget"
+                        }
+                    });
+                    return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response();
+                }
+            };
             let budget =
                 crate::tool_mediation::evaluate_trajectory_budget(used, state.trajectory_turn_cap);
             if budget.exhausted {

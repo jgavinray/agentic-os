@@ -478,6 +478,30 @@ mod tests {
     }
 
     #[test]
+    fn abort_metadata_includes_exploration_turns_for_persistence() {
+        // The abort metadata must carry exploration_turns so the persisted
+        // request event records how many turns the trajectory spent in
+        // discovery before being aborted. This is the data the handler
+        // merges into request_metadata before calling
+        // begin_and_persist_request().
+        let evidence = TrajectoryToolEvidence {
+            exploration_turns: 10,
+            ..Default::default()
+        };
+        let policy = policy_for(RequestIntent::Implement, RequestArtifactType::Code);
+
+        let outcome = evaluate_discovery_gate(&evidence, &policy);
+        assert!(outcome.nudge.is_none(), "abort should not nudge");
+        let metadata = outcome.metadata.expect("metadata");
+        assert_eq!(metadata["discovery_gate"]["stage"], "abort");
+        assert_eq!(metadata["discovery_gate"]["exploration_turns"], 10);
+        assert_eq!(
+            metadata["discovery_gate"]["version"],
+            DISCOVERY_GATE_VERSION
+        );
+    }
+
+    #[test]
     fn metadata_version_is_v2() {
         let evidence = TrajectoryToolEvidence {
             exploration_turns: 4,
