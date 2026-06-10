@@ -50,7 +50,8 @@ pub use types::{
     ToolPayloadFormat, ToolSummary, TOOL_MEDIATION_POLICY_VERSION,
 };
 pub use validation_gate::{
-    evaluate_discovery_gate, evaluate_validation_gate, ValidationGateOutcome,
+    discovery_gate_stage, evaluate_discovery_gate, evaluate_validation_gate, DiscoveryGateStage,
+    ValidationGateOutcome,
 };
 
 #[cfg(test)]
