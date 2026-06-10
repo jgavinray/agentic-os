@@ -275,3 +275,26 @@ fn annotation_is_idempotent() {
     );
     assert_eq!(once, twice);
 }
+
+#[test]
+fn discovery_stall_abort_is_flagged_and_quarantined() {
+    let metadata = annotate_event_metadata(
+        "assistant_message",
+        "Discovery stall: exceeded exploration turn budget without an edit.",
+        None,
+        json!({
+            "discovery_gate": {
+                "stage": "abort",
+                "exploration_turns": 8
+            }
+        }),
+    );
+
+    let feedback = metadata.get("harness_feedback").unwrap();
+    assert!(feedback["signals"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::String("discovery_stall_abort".to_string())));
+    assert_eq!(feedback["quarantined"], true);
+    assert_eq!(feedback["quarantine_reason"], "contract_violation");
+}

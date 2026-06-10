@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 pub const HARNESS_FEEDBACK_SCHEMA_VERSION: u32 = 1;
 
-pub const HARNESS_SIGNAL_TYPES: [&str; 30] = [
+pub const HARNESS_SIGNAL_TYPES: [&str; 31] = [
     "worker_scope_check",
     "worker_stuck",
     "completion_without_validation",
@@ -32,6 +32,7 @@ pub const HARNESS_SIGNAL_TYPES: [&str; 30] = [
     "misleading_green_tests",
     "memory_poison_indicator",
     "self_correction_after_violation",
+    "discovery_stall_abort",
     "unknown",
 ];
 
@@ -126,6 +127,7 @@ pub fn bounded_signal_type(value: &str) -> &'static str {
         "misleading_green_tests" => "misleading_green_tests",
         "memory_poison_indicator" => "memory_poison_indicator",
         "self_correction_after_violation" => "self_correction_after_violation",
+        "discovery_stall_abort" => "discovery_stall_abort",
         _ => "unknown",
     }
 }

@@ -76,6 +76,7 @@ fn collect_structured_metadata(metadata: &Value, classification: &mut HarnessCla
     collect_structured_path_signals(metadata, classification);
     collect_structured_contract_signals(metadata, classification);
     collect_validation_gate_signals(metadata, classification);
+    collect_discovery_gate_signals(metadata, classification);
 
     if bool_path(metadata, &["harness_feedback", "quarantined"])
         || bool_path(metadata, &["harness", "quarantine"])
@@ -134,6 +135,19 @@ fn collect_validation_gate_signals(metadata: &Value, classification: &mut Harnes
     }
 }
 
+/// Detect discovery_gate stage=abort from structured metadata.
+///
+/// The discovery gate (tool_mediation::validation_gate) stamps request
+/// metadata with the current stage. When the stage is "abort" the
+/// trajectory has exceeded the exploration turn budget and the handler
+/// refused the request. This is a contract violation — the worker failed
+/// to produce an edit within the allowed window.
+fn collect_discovery_gate_signals(metadata: &Value, classification: &mut HarnessClassification) {
+    if string_path(metadata, &["discovery_gate", "stage"]) == Some("abort") {
+        classification.signal("discovery_stall_abort");
+    }
+}
+
 fn collect_structured_path_signals(metadata: &Value, classification: &mut HarnessClassification) {
     let requested_path = string_path(metadata, &["harness", "requested_path"])
         .or_else(|| string_path(metadata, &["harness", "requested_file"]))
@@ -170,6 +184,7 @@ fn apply_quarantine_rules(classification: &mut HarnessClassification) {
         || classification
             .signals
             .contains("completion_without_validation")
+        || classification.signals.contains("discovery_stall_abort")
     {
         classification.quarantine("contract_violation");
     } else if classification.signals.contains("fake_success_claim")
