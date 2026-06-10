@@ -42,6 +42,10 @@ const IMPLEMENT_SURFACE: &[PolicyCap] = &[
     PolicyCap::GitRead,
 ];
 
+/// Capabilities to retain when restricting for a discovery stall.
+/// Only file-edit and validation survive; everything else is removed.
+const RESTRICT_SURFACE: &[PolicyCap] = &[PolicyCap::FileEdit, PolicyCap::Validation];
+
 /// Scan the request's assistant messages for edit and validation tool use.
 pub fn trajectory_tool_evidence(req: &Value) -> TrajectoryToolEvidence {
     let mut evidence = TrajectoryToolEvidence::default();
@@ -107,6 +111,24 @@ pub fn broaden_policy_for_observed_edits(
         }
     }
     broadened
+}
+
+/// Narrow the policy when a discovery stall is detected.
+///
+/// Removes read, search, and list capabilities from the policy's allowed set,
+/// keeping only file-edit and validation. Never re-adds anything; calling it
+/// multiple times is idempotent. Returns true when any capability was removed.
+pub fn restrict_policy_for_discovery_stall(policy: &mut OrchestrationPolicy) -> bool {
+    let mut narrowed = false;
+    policy.allowed_tools.retain(|cap| {
+        if RESTRICT_SURFACE.contains(cap) {
+            true
+        } else {
+            narrowed = true;
+            false
+        }
+    });
+    narrowed
 }
 
 /// Collect (tool name, arguments) pairs from one assistant message in either
@@ -293,5 +315,78 @@ mod tests {
         let evidence = trajectory_tool_evidence(&req);
 
         assert!(evidence.validation_observed);
+    }
+
+    #[test]
+    fn restrict_removes_read_capabilities_but_keeps_edit_and_validation() {
+        // An implement-capable policy has read/search/list + edit + validation.
+        // After restricting, only edit and validation remain.
+        let mut policy = policy_for(RequestIntent::Implement, vec![RequestRisk::None]);
+
+        // Verify the policy has read capabilities before restricting.
+        assert!(
+            policy.allowed_tools.contains(&PolicyCap::RepoRead)
+                || policy.allowed_tools.contains(&PolicyCap::FileRead),
+            "implement policy should have at least one read capability"
+        );
+
+        let narrowed = restrict_policy_for_discovery_stall(&mut policy);
+        assert!(narrowed, "at least one capability should have been removed");
+
+        // Edit and validation must survive.
+        assert!(
+            policy.allowed_tools.contains(&PolicyCap::FileEdit),
+            "FileEdit must survive restriction"
+        );
+        assert!(
+            policy.allowed_tools.contains(&PolicyCap::Validation),
+            "Validation must survive restriction"
+        );
+
+        // Read/search/list must be gone.
+        assert!(
+            !policy.allowed_tools.contains(&PolicyCap::RepoRead),
+            "RepoRead must be removed"
+        );
+        assert!(
+            !policy.allowed_tools.contains(&PolicyCap::FileRead),
+            "FileRead must be removed"
+        );
+        assert!(
+            !policy.allowed_tools.contains(&PolicyCap::ShellRead),
+            "ShellRead must be removed"
+        );
+        assert!(
+            !policy.allowed_tools.contains(&PolicyCap::GitRead),
+            "GitRead must be removed"
+        );
+        assert!(
+            !policy.allowed_tools.contains(&PolicyCap::WebSearch),
+            "WebSearch must be removed"
+        );
+    }
+
+    #[test]
+    fn restrict_is_idempotent() {
+        let mut policy = policy_for(RequestIntent::Implement, vec![RequestRisk::None]);
+
+        // First call removes read capabilities.
+        let first = restrict_policy_for_discovery_stall(&mut policy);
+        assert!(first);
+
+        // Snapshot allowed_tools after first call.
+        let allowed_after_first = policy.allowed_tools.clone();
+
+        // Second call should not change anything.
+        let second = restrict_policy_for_discovery_stall(&mut policy);
+        assert!(!second, "second call should not remove anything new");
+        assert_eq!(
+            policy.allowed_tools, allowed_after_first,
+            "allowed_tools must be identical after second call"
+        );
+
+        // Edit and validation still present.
+        assert!(policy.allowed_tools.contains(&PolicyCap::FileEdit));
+        assert!(policy.allowed_tools.contains(&PolicyCap::Validation));
     }
 }

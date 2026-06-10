@@ -33,7 +33,8 @@ pub use authorization::{
     single_file_target_denial,
 };
 pub use broadening::{
-    broaden_policy_for_observed_edits, trajectory_tool_evidence, TrajectoryToolEvidence,
+    broaden_policy_for_observed_edits, restrict_policy_for_discovery_stall,
+    trajectory_tool_evidence, TrajectoryToolEvidence,
 };
 pub use classification::{
     bounded_capability, bounded_decision, bounded_reason, bounded_tool_action, detect_tool_intent,
