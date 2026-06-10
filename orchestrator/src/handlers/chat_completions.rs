@@ -245,6 +245,26 @@ pub async fn chat_completions(
         request_metadata.clone(),
     )
     .await;
+    if state.trajectory_turn_cap > 0 {
+        if let (Some(trajectory), Some(pool)) = (trajectory, state.capture_pool.as_ref()) {
+            let used = crate::tool_mediation::turns_used(pool, trajectory.trajectory_id)
+                .await
+                .unwrap_or(0); // budget check is best-effort; DB failure must not block
+            let budget =
+                crate::tool_mediation::evaluate_trajectory_budget(used, state.trajectory_turn_cap);
+            if budget.exhausted {
+                tracing::warn!(trajectory_id = %trajectory.trajectory_id, turns = used,
+                    "trajectory turn budget exhausted; refusing to proxy");
+                let body = serde_json::json!({
+                    "error": {
+                        "type": "trajectory_budget_exhausted",
+                        "message": format!("trajectory used {used} turns; cap is {}", state.trajectory_turn_cap),
+                    }
+                });
+                return (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response();
+            }
+        }
+    }
     let (context_pack_id, context_pack_hash) = pack_context_into_req(
         &state,
         &mut req,

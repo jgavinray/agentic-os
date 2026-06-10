@@ -43,7 +43,7 @@ pub use shaping::{
     shape_anthropic_request, shape_anthropic_request_with_policy, shape_openai_request,
     shape_openai_request_with_policy,
 };
-pub use trajectory_budget::{evaluate_trajectory_budget, TrajectoryBudgetOutcome};
+pub use trajectory_budget::{evaluate_trajectory_budget, turns_used, TrajectoryBudgetOutcome};
 pub use types::{
     missing_implementation_tool_capabilities, policy_requires_implementation_tool_surface,
     ToolAuthorizeRequest, ToolAuthorizeResponse, ToolCapability, ToolIntent, ToolMenuOutcome,
