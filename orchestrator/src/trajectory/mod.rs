@@ -14,6 +14,7 @@ pub mod roles;
 pub mod summary;
 pub mod summary_status;
 pub mod types;
+pub mod verdict;
 
 pub use events::{
     context_pack_event, make_request_metadata, model_response_metadata, trajectory_result_event,
