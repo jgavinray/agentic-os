@@ -156,6 +156,28 @@ pub async fn messages(
             "policy broadened: trajectory history shows edit tool use"
         );
     }
+    let discovery_stage =
+        crate::tool_mediation::discovery_gate_stage(&trajectory_evidence, &request_policy);
+    if discovery_stage == crate::tool_mediation::DiscoveryGateStage::Abort {
+        tracing::warn!(
+            endpoint = "messages",
+            turns = trajectory_evidence.exploration_turns,
+            "discovery stall abort"
+        );
+        return anthropic::error(
+            StatusCode::CONFLICT,
+            "discovery_stall_abort",
+            format!(
+                "trajectory stalled in discovery after {} turns without an edit; aborted",
+                trajectory_evidence.exploration_turns
+            ),
+        );
+    }
+    if discovery_stage == crate::tool_mediation::DiscoveryGateStage::Restrict
+        && crate::tool_mediation::restrict_policy_for_discovery_stall(&mut request_policy)
+    {
+        tracing::info!(endpoint = "messages", "policy restricted: discovery stall");
+    }
     let tool_mediation_metadata = if state.tool_mediation_enabled {
         // Same policy-aware shaping as the OpenAI endpoint, but applied to the
         // Anthropic `tools` shape. The payload stays Anthropic-formatted all the

@@ -160,6 +160,33 @@ pub async fn chat_completions(
             "policy broadened: trajectory history shows edit tool use"
         );
     }
+    let discovery_stage =
+        crate::tool_mediation::discovery_gate_stage(&trajectory_evidence, &request_policy);
+    if discovery_stage == crate::tool_mediation::DiscoveryGateStage::Abort {
+        tracing::warn!(
+            endpoint = "chat/completions",
+            turns = trajectory_evidence.exploration_turns,
+            "discovery stall abort"
+        );
+        let body = serde_json::json!({
+            "error": {
+                "type": "discovery_stall_abort",
+                "message": format!(
+                    "trajectory stalled in discovery after {} turns without an edit; aborted",
+                    trajectory_evidence.exploration_turns
+                ),
+            }
+        });
+        return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+    }
+    if discovery_stage == crate::tool_mediation::DiscoveryGateStage::Restrict
+        && crate::tool_mediation::restrict_policy_for_discovery_stall(&mut request_policy)
+    {
+        tracing::info!(
+            endpoint = "chat/completions",
+            "policy restricted: discovery stall"
+        );
+    }
     let tool_mediation_metadata = if state.tool_mediation_enabled {
         let outcome = crate::tool_mediation::shape_openai_request_with_policy(
             &mut req,
