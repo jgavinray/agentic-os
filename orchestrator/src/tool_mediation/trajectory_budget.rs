@@ -4,7 +4,9 @@
 //! configured cap is reached the orchestrator refuses to proxy the next
 //! request and returns HTTP 429 before calling LiteLLM.
 
+use deadpool_postgres::Pool;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 pub const TRAJECTORY_BUDGET_VERSION: &str = "trajectory-budget-v1";
 
@@ -37,6 +39,18 @@ pub fn evaluate_trajectory_budget(turns_used: usize, turn_cap: usize) -> Traject
         exhausted,
         metadata,
     }
+}
+
+/// Count the number of turns (ledger rows) for a trajectory.
+pub async fn turns_used(pool: &Pool, trajectory_id: Uuid) -> Result<usize, anyhow::Error> {
+    let conn = pool.get().await?;
+    let row = conn
+        .query_one(
+            "SELECT COUNT(*) FROM litellm_call_ledger WHERE trajectory_id = $1",
+            &[&trajectory_id],
+        )
+        .await?;
+    Ok(row.get::<_, i64>(0) as usize)
 }
 
 #[cfg(test)]
