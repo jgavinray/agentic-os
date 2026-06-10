@@ -105,6 +105,8 @@ pub struct AppState {
     pub tool_mediation_enabled: bool,
     /// Enables classification-driven model routing (recommended_route → model).
     pub classification_routing_enabled: bool,
+    /// Hard turn cap per trajectory. 0 means disabled.
+    pub trajectory_turn_cap: usize,
     /// Model used for RecommendedRoute::SmallLocalModel when routing is on.
     pub route_model_small: Option<String>,
     /// Model used for RecommendedRoute::StrongLocalModel when routing is on.
