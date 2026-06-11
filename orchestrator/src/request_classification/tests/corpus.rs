@@ -9,6 +9,15 @@
 use super::test_support::event;
 use super::*;
 
+fn assert_classifies_as(id: &str, text: &str, expected: RequestIntent) {
+    let row = classify_request_event(&event(id, text, None));
+    assert_eq!(
+        row.intent, expected,
+        "corpus case {id} text: {text:?} (runner_up={:?}, margin={:?})",
+        row.features["intent_runner_up"], row.features["intent_margin"]
+    );
+}
+
 #[test]
 fn golden_corpus_intents() {
     let cases: &[(&str, &str, RequestIntent)] = &[
@@ -107,11 +116,30 @@ fn golden_corpus_intents() {
     ];
 
     for (id, text, expected) in cases {
-        let row = classify_request_event(&event(id, text, None));
-        assert_eq!(
-            row.intent, *expected,
-            "corpus case {id} text: {text:?} (runner_up={:?}, margin={:?})",
-            row.features["intent_runner_up"], row.features["intent_margin"]
+        assert_classifies_as(id, text, *expected);
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DataCorpusCase {
+    text: String,
+    expected_intent: String,
+}
+
+#[test]
+fn data_file_corpus_cases_classify_correctly() {
+    let cases: Vec<DataCorpusCase> = serde_json::from_str(include_str!(
+        "../../../tests_data/classification_corpus.json"
+    ))
+    .expect("classification_corpus.json must be valid JSON");
+
+    for (idx, case) in cases.iter().enumerate() {
+        let expected = RequestIntent::from_label(&case.expected_intent);
+        assert!(
+            expected != RequestIntent::Unknown || case.expected_intent == RequestIntent::Unknown.as_str(),
+            "classification_corpus.json case {idx} has unknown expected_intent label {:?}; use a RequestIntent::as_str() value",
+            case.expected_intent
         );
+        assert_classifies_as(&format!("data-file-{idx}"), &case.text, expected);
     }
 }
