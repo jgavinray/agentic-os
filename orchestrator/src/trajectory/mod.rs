@@ -10,6 +10,7 @@ use serde_json::Value;
 
 pub mod event_payload;
 pub mod events;
+pub mod lesson;
 pub mod retry_brief;
 pub mod roles;
 pub mod summary;
@@ -23,6 +24,7 @@ pub use events::{
     make_request_metadata, model_response_metadata, response_has_tool_calls,
     trajectory_result_event,
 };
+pub use lesson::{compose_failure_lesson, TRAJECTORY_LESSON_VERSION};
 pub use roles::{
     default_role_for_event_type, is_trajectory_participating_event_type, validate_event_role,
 };
