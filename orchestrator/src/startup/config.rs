@@ -31,6 +31,12 @@ pub struct StartupConfig {
     pub feature_extraction_enabled: bool,
     pub tool_mediation_enabled: bool,
     pub classification_routing_enabled: bool,
+    /// Enables history compaction (old tool-result clamping) before forwarding.
+    pub history_compaction_enabled: bool,
+    /// Number of recent assistant turns to keep unclamped during compaction.
+    pub history_keep_recent_turns: usize,
+    /// Byte threshold — tool-result payloads at or under this size are left alone.
+    pub history_clamp_bytes: usize,
     pub trajectory_turn_cap: usize,
     pub route_model_small: Option<String>,
     pub route_model_strong: Option<String>,
@@ -110,6 +116,9 @@ pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
             "CLASSIFICATION_ROUTING_ENABLED",
             false,
         ),
+        history_compaction_enabled: startup_env::bool_env("HISTORY_COMPACTION_ENABLED", false),
+        history_keep_recent_turns: startup_env::parsed_env("HISTORY_KEEP_RECENT_TURNS", 3),
+        history_clamp_bytes: startup_env::parsed_env("HISTORY_CLAMP_BYTES", 1500),
         trajectory_turn_cap: startup_env::parsed_env("TRAJECTORY_TURN_CAP", 0),
         route_model_small: startup_env::optional_trimmed_env("ROUTE_MODEL_SMALL"),
         route_model_strong: startup_env::optional_trimmed_env("ROUTE_MODEL_STRONG"),

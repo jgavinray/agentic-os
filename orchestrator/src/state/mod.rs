@@ -105,6 +105,12 @@ pub struct AppState {
     pub tool_mediation_enabled: bool,
     /// Enables classification-driven model routing (recommended_route → model).
     pub classification_routing_enabled: bool,
+    /// Enables history compaction (old tool-result clamping) before forwarding.
+    pub history_compaction_enabled: bool,
+    /// Number of recent assistant turns to keep unclamped during compaction.
+    pub history_keep_recent_turns: usize,
+    /// Byte threshold — tool-result payloads at or under this size are left alone.
+    pub history_clamp_bytes: usize,
     /// Hard turn cap per trajectory. 0 means disabled.
     pub trajectory_turn_cap: usize,
     /// Model used for RecommendedRoute::SmallLocalModel when routing is on.

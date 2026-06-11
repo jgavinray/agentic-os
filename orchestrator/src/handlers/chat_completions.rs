@@ -245,6 +245,10 @@ pub async fn chat_completions(
         execution_plan_metadata,
         classification_routing_metadata,
         prompt_intervention_metadata,
+        // Compaction metadata is not included here: compaction runs after
+        // persist_then_check_abort (see below) so the persisted request_metadata
+        // captures the pre-compaction state. Compaction outcome is logged
+        // separately when it executes.
         baseline_metadata,
     ]);
     let (trajectory, request_event_id) = match persist_then_check_abort(
@@ -319,6 +323,25 @@ pub async fn chat_completions(
     let trajectory_verdict = trajectory.map(|_| {
         crate::trajectory::verdict::deterministic_verdict(&trajectory_evidence, &request_policy)
     });
+    // History compaction runs after evidence scanning, prompt intervention,
+    // persistence, and trajectory budget/verdict — immediately before context
+    // injection mutates the request. This ensures evidence/intervention see the
+    // unmodified history and the persisted metadata reflects pre-compaction state.
+    if state.history_compaction_enabled {
+        let outcome = crate::history_compaction::compact_openai_history(
+            &mut req,
+            state.history_keep_recent_turns,
+            state.history_clamp_bytes,
+        );
+        if outcome.blocks_clamped > 0 {
+            tracing::info!(
+                endpoint = "chat/completions",
+                blocks_clamped = outcome.blocks_clamped,
+                bytes_saved = outcome.bytes_saved,
+                "history compaction applied"
+            );
+        }
+    }
     let (context_pack_id, context_pack_hash) = pack_context_into_req(
         &state,
         &mut req,
