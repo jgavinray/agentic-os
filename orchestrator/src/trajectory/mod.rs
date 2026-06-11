@@ -10,6 +10,7 @@ use serde_json::Value;
 
 pub mod event_payload;
 pub mod events;
+pub mod retry_brief;
 pub mod roles;
 pub mod summary;
 pub mod summary_status;
