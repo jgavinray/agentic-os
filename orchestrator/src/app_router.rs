@@ -40,6 +40,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router, anyhow::Error> {
             "/trajectories/:trajectory_id/retry-brief",
             get(handlers::retry_brief),
         )
+        .route(
+            "/classification/low-margin-export",
+            get(handlers::low_margin_export),
+        )
         .route("/cache/stats", get(handlers::cache_stats))
         .route("/metrics", get(handlers::metrics))
         .route("/metrics/json", get(handlers::metrics_json))

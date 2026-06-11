@@ -1,4 +1,5 @@
 pub mod checkpoints;
+pub mod classification_export;
 pub mod context;
 pub mod harness;
 pub mod health;

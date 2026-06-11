@@ -5,6 +5,15 @@ use crate::request_classification_types::{
     LabelCount, LowMarginIntent, ReportOptions, RequestClassificationReport, SessionRouteCount,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LowMarginExportRow {
+    pub text: String,
+    pub predicted_intent: String,
+    pub weight: i64,
+    pub margin: i64,
+    pub runner_up: Option<String>,
+}
+
 /// Intent decisions with a margin at or below this are "contested".
 const LOW_MARGIN_THRESHOLD: i64 = 10;
 
@@ -36,6 +45,46 @@ pub async fn request_classification_report(
         repeated_guardrail_sessions,
         low_margin_intents,
     })
+}
+
+pub async fn low_margin_export_rows(
+    pool: &Pool,
+    limit: i64,
+) -> Result<Vec<LowMarginExportRow>, anyhow::Error> {
+    let conn = pool.get().await?;
+    list_low_margin_export_rows(&conn, limit.clamp(1, 500)).await
+}
+
+async fn list_low_margin_export_rows(
+    conn: &deadpool_postgres::Object,
+    limit: i64,
+) -> Result<Vec<LowMarginExportRow>, anyhow::Error> {
+    let rows = conn
+        .query(
+            r#"SELECT coalesce(nullif(e.evidence, $$$$), e.summary) AS text,
+                    c.intent AS predicted_intent,
+                    (c.features->>$$intent_weight$$)::BIGINT AS weight,
+                    (c.features->>$$intent_margin$$)::BIGINT AS margin,
+                    c.features->>$$intent_runner_up$$ AS runner_up
+             FROM agent_request_classifications c
+             JOIN agent_events e ON e.id = c.event_id
+             WHERE c.features ? $$intent_margin$$
+               AND (c.features->>$$intent_margin$$)::BIGINT <= $1
+             ORDER BY c.event_created_at DESC
+             LIMIT $2"#,
+            &[&LOW_MARGIN_THRESHOLD, &limit],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| LowMarginExportRow {
+            text: row.get("text"),
+            predicted_intent: row.get("predicted_intent"),
+            weight: row.get("weight"),
+            margin: row.get("margin"),
+            runner_up: row.get("runner_up"),
+        })
+        .collect())
 }
 
 /// Most recent contested intent decisions: the winning weight barely beat the
