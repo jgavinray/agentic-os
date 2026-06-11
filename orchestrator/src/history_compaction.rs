@@ -43,7 +43,7 @@ pub fn compact_anthropic_history(
     // Find the cutoff index: the index of the keep_recent_turns-th assistant
     // message counting from the end. Messages at or after this index are
     // considered "recent" and are not clamped.
-    let cutoff_index = find_anthropic_cutoff_index(messages, keep_recent_turns);
+    let cutoff_index = find_cutoff_index(messages, keep_recent_turns);
     if cutoff_index.is_none() {
         return CompactionOutcome::default();
     }
@@ -96,13 +96,82 @@ pub fn compact_anthropic_history(
     }
 }
 
+/// Clamp old tool-result messages in an OpenAI-format request.
+///
+/// Walks `req["messages"]`, finds the cutoff index (the index of the
+/// `keep_recent_turns`-th assistant message counting from the end), and
+/// clamps `content` strings of `role == "tool"` messages before that cutoff.
+pub fn compact_openai_history(
+    req: &mut Value,
+    keep_recent_turns: usize,
+    clamp_bytes: usize,
+) -> CompactionOutcome {
+    let messages = match req.get_mut("messages").and_then(Value::as_array_mut) {
+        Some(m) => m,
+        None => return CompactionOutcome::default(),
+    };
+
+    // Find the cutoff index using the same semantics as the Anthropic shape.
+    let cutoff_index = find_cutoff_index(messages, keep_recent_turns);
+    if cutoff_index.is_none() {
+        return CompactionOutcome::default();
+    }
+    let cutoff_index = cutoff_index.unwrap();
+
+    let mut blocks_clamped: usize = 0;
+    let mut bytes_saved: usize = 0;
+
+    for (i, message) in messages.iter_mut().enumerate() {
+        if i >= cutoff_index {
+            continue;
+        }
+        // Only clamp content of tool messages.
+        if message.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        if let Some(content_str) = message.get("content").and_then(Value::as_str) {
+            let content_bytes = content_str.len();
+            if content_bytes > clamp_bytes {
+                let clamped = clamp_text(content_str);
+                bytes_saved += content_bytes.saturating_sub(clamped.len());
+                blocks_clamped += 1;
+                message["content"] = Value::String(clamped);
+            }
+        }
+    }
+
+    if blocks_clamped == 0 {
+        CompactionOutcome::default()
+    } else {
+        let mut inner = serde_json::Map::new();
+        inner.insert(
+            "version".to_string(),
+            Value::String(HISTORY_COMPACTION_VERSION.to_string()),
+        );
+        inner.insert(
+            "blocks_clamped".to_string(),
+            Value::Number(blocks_clamped.into()),
+        );
+        inner.insert("bytes_saved".to_string(), Value::Number(bytes_saved.into()));
+
+        let mut outer = serde_json::Map::new();
+        outer.insert("history_compaction".to_string(), Value::Object(inner));
+
+        CompactionOutcome {
+            blocks_clamped,
+            bytes_saved,
+            metadata: Some(Value::Object(outer)),
+        }
+    }
+}
+
 /// Find the index of the `keep_recent_turns`-th assistant message counting
 /// from the end. Returns `None` when there are fewer assistant messages than
 /// `keep_recent_turns`.
 ///
 /// The returned index is the first "recent" message — all messages before it
 /// are considered old.
-fn find_anthropic_cutoff_index(messages: &[Value], keep_recent_turns: usize) -> Option<usize> {
+fn find_cutoff_index(messages: &[Value], keep_recent_turns: usize) -> Option<usize> {
     if keep_recent_turns == 0 {
         return Some(0);
     }
@@ -230,7 +299,7 @@ mod tests {
             json!({"role": "user", "content": "hi"}),
             json!({"role": "assistant", "content": "ok"}),
         ];
-        assert_eq!(find_anthropic_cutoff_index(&messages, 3), None);
+        assert_eq!(find_cutoff_index(&messages, 3), None);
     }
 
     #[test]
@@ -239,7 +308,7 @@ mod tests {
             json!({"role": "user", "content": "hi"}),
             json!({"role": "assistant", "content": "ok"}),
         ];
-        assert_eq!(find_anthropic_cutoff_index(&messages, 0), Some(0));
+        assert_eq!(find_cutoff_index(&messages, 0), Some(0));
     }
 
     #[test]
@@ -253,7 +322,7 @@ mod tests {
             json!({"role": "assistant", "content": "a2"}),
         ];
         // keep_recent_turns=2: count a2 (1st from end), a1 (2nd from end) → cutoff at index 3
-        assert_eq!(find_anthropic_cutoff_index(&messages, 2), Some(3));
+        assert_eq!(find_cutoff_index(&messages, 2), Some(3));
     }
 
     // ------------------------------------------------------------------ //
@@ -615,5 +684,206 @@ mod tests {
         // keep_recent_turns=1: only the last assistant is recent.
         let outcome = compact_anthropic_history(&mut req, 1, 1500);
         assert_eq!(outcome.blocks_clamped, 2);
+    }
+
+    // ------------------------------------------------------------------ //
+    // compact_openai_history — integration (mirrors Task 1 tests)
+    // ------------------------------------------------------------------ //
+
+    #[test]
+    fn openai_nothing_clamped_when_all_turns_recent() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "tool", "content": "a".repeat(2000)},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        let outcome = compact_openai_history(&mut req, 3, 1500);
+        assert_eq!(outcome.blocks_clamped, 0);
+        assert_eq!(outcome.bytes_saved, 0);
+        assert!(outcome.metadata.is_none());
+    }
+
+    #[test]
+    fn openai_old_large_tool_content_clamped_with_marker() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": "a".repeat(3000)},
+                {"role": "assistant", "content": "got it"},
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        // keep_recent_turns=1: only the last assistant is recent.
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        assert_eq!(outcome.blocks_clamped, 1);
+        assert!(outcome.bytes_saved > 0);
+        assert!(outcome.metadata.is_some());
+
+        // Verify the marker is in the clamped content.
+        let content = req["messages"][2]["content"].as_str().unwrap();
+        assert!(content.contains("[orchestrator clamped"));
+        assert!(content.contains("old tool output"));
+    }
+
+    #[test]
+    fn openai_recent_tool_content_untouched() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": "a".repeat(3000)},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        // keep_recent_turns=1: the last assistant is recent; the tool message
+        // is before it, so it gets clamped. With keep_recent_turns=2, the
+        // assistant at index 1 is the cutoff — the tool at index 2 is after.
+        let outcome = compact_openai_history(&mut req, 2, 1500);
+        assert_eq!(outcome.blocks_clamped, 0);
+        assert!(outcome.metadata.is_none());
+    }
+
+    #[test]
+    fn openai_non_tool_messages_untouched() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "b".repeat(3000)},
+                {"role": "assistant", "content": "c".repeat(3000)},
+                {"role": "tool", "content": "a".repeat(3000)},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        assert_eq!(outcome.blocks_clamped, 1);
+
+        // User and assistant content must be untouched.
+        assert_eq!(req["messages"][0]["content"].as_str().unwrap().len(), 3000);
+        assert_eq!(req["messages"][1]["content"].as_str().unwrap().len(), 3000);
+    }
+
+    #[test]
+    fn openai_under_limit_untouched() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": "short result"},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        assert_eq!(outcome.blocks_clamped, 0);
+        assert!(outcome.metadata.is_none());
+    }
+
+    #[test]
+    fn openai_multibyte_utf8_safety() {
+        let payload = "日本語".repeat(1000); // 12000 bytes
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": payload},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        assert_eq!(outcome.blocks_clamped, 1);
+
+        // Verify the result is valid UTF-8 (no panic from bad slicing).
+        let content = req["messages"][2]["content"].as_str().unwrap();
+        assert!(content.is_char_boundary(0));
+        assert!(content.contains("[orchestrator clamped"));
+    }
+
+    #[test]
+    fn openai_multiple_old_tool_messages_clamped() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "r1"},
+                {"role": "tool", "content": "b".repeat(2000)},
+                {"role": "assistant", "content": "r2"},
+                {"role": "tool", "content": "c".repeat(2000)},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        // keep_recent_turns=1: only the last assistant is recent.
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        assert_eq!(outcome.blocks_clamped, 2);
+    }
+
+    #[test]
+    fn openai_empty_messages_array() {
+        let mut req = json!({
+            "messages": []
+        });
+        let outcome = compact_openai_history(&mut req, 3, 1500);
+        assert_eq!(outcome.blocks_clamped, 0);
+    }
+
+    #[test]
+    fn openai_no_messages_key() {
+        let mut req = json!({});
+        let outcome = compact_openai_history(&mut req, 3, 1500);
+        assert_eq!(outcome.blocks_clamped, 0);
+    }
+
+    #[test]
+    fn openai_metadata_contains_version_and_counts() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": "a".repeat(3000)},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        let meta = outcome.metadata.as_ref().unwrap();
+        assert_eq!(
+            meta["history_compaction"]["version"].as_str().unwrap(),
+            HISTORY_COMPACTION_VERSION
+        );
+        assert_eq!(
+            meta["history_compaction"]["blocks_clamped"]
+                .as_u64()
+                .unwrap(),
+            1
+        );
+        assert!(meta["history_compaction"]["bytes_saved"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn openai_tool_with_null_content_does_not_panic() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": null},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        assert_eq!(outcome.blocks_clamped, 0);
+    }
+
+    #[test]
+    fn openai_unknown_shapes_do_not_panic() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": null},
+                {"role": "assistant", "content": "not an array"},
+                {"role": "unknown_role", "content": "a".repeat(3000)},
+                {"role": "assistant", "content": "done"},
+            ]
+        });
+        let outcome = compact_openai_history(&mut req, 1, 1500);
+        assert_eq!(outcome.blocks_clamped, 0);
     }
 }
