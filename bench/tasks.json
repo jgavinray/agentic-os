@@ -1,0 +1,20 @@
+[
+  {
+    "id": "single-file-fix",
+    "fixture": "fixtures/single-file-fix",
+    "prompt": "Fix the off-by-one bug in src/lib.rs so cargo test passes. Edit only src/lib.rs.",
+    "expect": { "min_edits": 1, "validation_required": true, "max_turns": 12 }
+  },
+  {
+    "id": "add-function",
+    "fixture": "fixtures/add-function",
+    "prompt": "Add a public function `clamp(value: i64, lo: i64, hi: i64) -> i64` to src/lib.rs with a unit test, then run cargo test.",
+    "expect": { "min_edits": 1, "validation_required": true, "max_turns": 12 }
+  },
+  {
+    "id": "config-change",
+    "fixture": "fixtures/config-change",
+    "prompt": "Change the port in config.toml from 8080 to 9090. Do not modify any other file.",
+    "expect": { "min_edits": 1, "validation_required": false, "max_turns": 8 }
+  }
+]
