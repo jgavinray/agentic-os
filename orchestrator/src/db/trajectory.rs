@@ -101,3 +101,27 @@ fn append_chain_tree(
         }
     }
 }
+
+pub async fn first_user_message_content(
+    pool: &Pool,
+    trajectory_id: Uuid,
+) -> Result<Option<String>, anyhow::Error> {
+    let conn = pool.get().await?;
+    let row = conn
+        .query_opt(
+            "SELECT summary, evidence
+             FROM agent_events
+             WHERE trajectory_id = $1 AND event_type = 'user_message'
+             ORDER BY created_at ASC, id ASC
+             LIMIT 1",
+            &[&trajectory_id],
+        )
+        .await?;
+    Ok(row.map(|row| {
+        let summary: String = row.get(0);
+        let evidence: Option<String> = row.get(1);
+        evidence
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(summary)
+    }))
+}

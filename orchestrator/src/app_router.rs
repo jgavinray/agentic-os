@@ -36,6 +36,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router, anyhow::Error> {
             "/context/artifacts",
             get(handlers::context_artifacts).post(handlers::register_context_artifact),
         )
+        .route(
+            "/trajectories/:trajectory_id/retry-brief",
+            get(handlers::retry_brief),
+        )
         .route("/cache/stats", get(handlers::cache_stats))
         .route("/metrics", get(handlers::metrics))
         .route("/metrics/json", get(handlers::metrics_json))

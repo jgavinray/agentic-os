@@ -3,6 +3,7 @@ pub mod context;
 pub mod harness;
 pub mod health;
 pub mod observability;
+pub mod retry_brief;
 pub mod search;
 pub mod sessions;
 pub mod tools;

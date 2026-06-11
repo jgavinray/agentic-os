@@ -8,6 +8,13 @@ use crate::trajectory::verdict::{VerdictOutcome, TRAJECTORY_VERDICT_VERSION};
 use deadpool_postgres::Pool;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTrajectoryVerdict {
+    pub verdict: String,
+    pub reasons: Vec<String>,
+    pub recommended_followup: Option<String>,
+}
+
 /// Initialize capture-side storage for trajectory verdicts.
 pub async fn init(pool: &Pool) -> Result<(), anyhow::Error> {
     let conn = pool.get().await?;
@@ -28,20 +35,24 @@ pub async fn init(pool: &Pool) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Return the latest verdict and reasons for a trajectory, ordered by created_at DESC.
+/// Return the latest verdict for a trajectory, ordered by created_at DESC.
 pub async fn latest_verdict(
     pool: &Pool,
     trajectory_id: Uuid,
-) -> Result<Option<(String, Vec<String>)>, anyhow::Error> {
+) -> Result<Option<StoredTrajectoryVerdict>, anyhow::Error> {
     let conn = pool.get().await?;
     let row = conn
         .query_opt(
-            "SELECT verdict, reasons FROM trajectory_verdicts
+            "SELECT verdict, reasons, recommended_followup FROM trajectory_verdicts
              WHERE trajectory_id = $1 ORDER BY created_at DESC LIMIT 1",
             &[&trajectory_id],
         )
         .await?;
-    Ok(row.map(|row| (row.get::<_, String>(0), row.get::<_, Vec<String>>(1))))
+    Ok(row.map(|row| StoredTrajectoryVerdict {
+        verdict: row.get::<_, String>(0),
+        reasons: row.get::<_, Vec<String>>(1),
+        recommended_followup: row.get::<_, Option<String>>(2),
+    }))
 }
 
 /// Record a verdict. Best-effort: storage failure must not break the call path.

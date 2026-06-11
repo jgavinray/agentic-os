@@ -42,6 +42,22 @@ pub async fn first_target(
     Ok(row.map(|row| row.get::<_, String>(0)))
 }
 
+/// All edit targets recorded for the trajectory in first-seen order.
+pub async fn all_targets(pool: &Pool, trajectory_id: Uuid) -> Result<Vec<String>, anyhow::Error> {
+    let conn = pool.get().await?;
+    let rows = conn
+        .query(
+            "SELECT target_path FROM trajectory_edit_targets
+             WHERE trajectory_id = $1 ORDER BY created_at ASC, id ASC",
+            &[&trajectory_id],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect())
+}
+
 /// Record an allowed edit target. Best-effort: storage failure must not break
 /// the authorization path.
 pub fn record_target_best_effort(pool: Option<&Pool>, trajectory_id: Uuid, target_path: String) {
