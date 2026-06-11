@@ -46,7 +46,12 @@ pub(crate) async fn persist_openai_trajectory_response(
             crate::trajectory::append_trajectory_verdict_metadata(&mut metadata, outcome);
             crate::trajectory::verdict_store::record_verdict_best_effort(
                 state.capture_pool.as_ref(),
-                trajectory.trajectory_id,
+                &state.pool,
+                state.embedder.clone(),
+                state.qdrant_url.clone(),
+                session_id.to_string(),
+                repo.to_string(),
+                trajectory,
                 outcome,
             );
         }

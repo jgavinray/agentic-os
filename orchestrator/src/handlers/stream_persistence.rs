@@ -97,7 +97,12 @@ async fn persist_stream_trajectory_response(
             crate::trajectory::append_trajectory_verdict_metadata(&mut metadata, outcome);
             crate::trajectory::verdict_store::record_verdict_best_effort(
                 completion.state.capture_pool.as_ref(),
-                trajectory.trajectory_id,
+                &completion.state.pool,
+                completion.state.embedder.clone(),
+                completion.state.qdrant_url.clone(),
+                session_id.to_string(),
+                completion.repo.clone(),
+                trajectory,
                 outcome,
             );
         }
