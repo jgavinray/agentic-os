@@ -20,6 +20,7 @@ pub mod execution_feedback;
 pub mod feature_extraction;
 pub mod handlers;
 pub mod harness_feedback;
+pub mod history_compaction;
 pub mod hybrid;
 pub mod litellm;
 pub mod local_reasoning;
