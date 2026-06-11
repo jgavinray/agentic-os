@@ -11,6 +11,7 @@ use crate::handlers_openai_persistence::{
 use crate::handlers_usage::record_success_usage;
 use crate::proxy_support::dispatch_non_streaming_raw;
 use crate::state::{AppState, TokenUsage};
+use crate::trajectory::verdict::VerdictOutcome;
 use crate::trajectory::TrajectoryContext;
 
 #[allow(clippy::too_many_arguments)]
@@ -31,6 +32,7 @@ pub(crate) async fn handle_openai_non_streaming(
     finalizer: crate::litellm::LiteLlmCallFinalizer,
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: RawHttpCapture,
+    trajectory_verdict: Option<VerdictOutcome>,
 ) -> Response {
     match dispatch_non_streaming_raw(state, &req, &finalizer).await {
         Ok((val, latency_ms)) => {
@@ -73,6 +75,7 @@ pub(crate) async fn handle_openai_non_streaming(
                     trajectory,
                     request_event_id,
                     tool_results,
+                    trajectory_verdict,
                 )
                 .await;
             } else {

@@ -31,6 +31,7 @@ pub(crate) async fn handle_streaming(
     finalizer: crate::litellm::LiteLlmCallFinalizer,
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: crate::client_capture::RawHttpCapture,
+    trajectory_verdict: Option<crate::trajectory::verdict::VerdictOutcome>,
 ) -> Response {
     let dispatch = match dispatch_openai_streaming(state, req, finalizer).await {
         Ok(dispatch) => dispatch,
@@ -129,6 +130,7 @@ pub(crate) async fn handle_streaming(
                 trajectory,
                 request_event_id,
                 context_pack_id,
+                trajectory_verdict,
                 started,
             })
             .await;

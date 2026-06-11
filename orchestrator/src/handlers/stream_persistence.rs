@@ -77,18 +77,31 @@ async fn persist_stream_trajectory_response(
     assistant_content: &str,
     tool_results: Vec<CapturedToolResult>,
 ) {
+    let finish_reason = crate::sse::optional_stop_reason_from_sse(raw);
     let (input_tokens, output_tokens) = optional_token_usage_from_sse(raw);
-    let metadata = crate::trajectory::model_response_metadata(
+    let mut metadata = crate::trajectory::model_response_metadata(
         &completion.state.default_model,
         "litellm",
         input_tokens,
         output_tokens,
         Some(completion.started.elapsed().as_millis() as i64),
-        crate::sse::optional_stop_reason_from_sse(raw),
+        finish_reason.clone(),
         completion.request_metadata.clone(),
         completion.context_pack_id,
         Some(trajectory),
     );
+    if let Some(outcome) = completion.trajectory_verdict.as_ref() {
+        if crate::trajectory::is_terminal_finish_reason(finish_reason.as_deref())
+            && tool_results.is_empty()
+        {
+            crate::trajectory::append_trajectory_verdict_metadata(&mut metadata, outcome);
+            crate::trajectory::verdict_store::record_verdict_best_effort(
+                completion.state.capture_pool.as_ref(),
+                trajectory.trajectory_id,
+                outcome,
+            );
+        }
+    }
     let assistant_event_id = persist_model_response_event(
         &completion.state,
         session_id,

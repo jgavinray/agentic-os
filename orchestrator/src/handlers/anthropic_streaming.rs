@@ -29,6 +29,7 @@ pub(crate) async fn handle_streaming_anthropic(
     mut finalizer: crate::litellm::LiteLlmCallFinalizer,
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: crate::client_capture::RawHttpCapture,
+    trajectory_verdict: Option<crate::trajectory::verdict::VerdictOutcome>,
 ) -> Response {
     let started = finalizer.attempt_mut().started_at;
     let dispatch = match dispatch_anthropic_streaming_with_retry(
@@ -145,6 +146,7 @@ pub(crate) async fn handle_streaming_anthropic(
                 request_metadata,
                 session_id,
                 trajectory,
+                trajectory_verdict,
                 request_event_id,
                 context_pack_id,
                 started,

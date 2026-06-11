@@ -7,6 +7,7 @@ use crate::event_capture::{
     persist_model_response_event,
 };
 use crate::state::AppState;
+use crate::trajectory::verdict::VerdictOutcome;
 use crate::trajectory::TrajectoryContext;
 
 #[allow(clippy::too_many_arguments)]
@@ -23,19 +24,33 @@ pub(crate) async fn persist_anthropic_trajectory_response(
     trajectory: TrajectoryContext,
     request_event_id: Option<Uuid>,
     tool_results: Vec<crate::execution_feedback::CapturedToolResult>,
+    trajectory_verdict: Option<VerdictOutcome>,
 ) {
     let (input_tokens, output_tokens) = crate::trajectory::optional_token_counts_from_value(val);
-    let metadata = crate::trajectory::model_response_metadata(
+    let finish_reason = crate::trajectory::model_finish_reason(val);
+    let mut metadata = crate::trajectory::model_response_metadata(
         &state.default_model,
         "litellm",
         input_tokens,
         output_tokens,
         Some(latency_ms),
-        crate::trajectory::model_finish_reason(val),
+        finish_reason.clone(),
         request_metadata,
         context_pack_id,
         Some(trajectory),
     );
+    if let Some(outcome) = trajectory_verdict.as_ref() {
+        if crate::trajectory::is_terminal_finish_reason(finish_reason.as_deref())
+            && !crate::trajectory::response_has_tool_calls(val)
+        {
+            crate::trajectory::append_trajectory_verdict_metadata(&mut metadata, outcome);
+            crate::trajectory::verdict_store::record_verdict_best_effort(
+                state.capture_pool.as_ref(),
+                trajectory.trajectory_id,
+                outcome,
+            );
+        }
+    }
     let assistant_event_id = persist_model_response_event(
         state,
         session_id,

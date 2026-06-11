@@ -2,6 +2,7 @@ use crate::db::AgentEvent;
 use crate::trajectory::types::{
     EventRole, TrajectoryContext, EVENT_TYPE_CONTEXT_PACK, EVENT_TYPE_TRAJECTORY_RESULT,
 };
+use crate::trajectory::verdict::{VerdictOutcome, TRAJECTORY_VERDICT_VERSION};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -150,4 +151,165 @@ pub fn model_response_metadata(
         metadata["attempt_index"] = json!(trajectory.attempt_index);
     }
     metadata
+}
+
+/// Returns true when the finish reason indicates a terminal (non-tool) completion.
+pub fn is_terminal_finish_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some("end_turn") | Some("stop"))
+}
+
+/// Returns true when the response JSON indicates the model emitted tool calls.
+///
+/// Detects both Anthropic-style `content` arrays with `"type": "tool_use"` and
+/// OpenAI-style `choices[*].message.tool_calls` arrays that are non-empty.
+pub fn response_has_tool_calls(value: &Value) -> bool {
+    // Anthropic: content array with any object whose type == "tool_use"
+    if let Some(content) = value.get("content").and_then(|c| c.as_array()) {
+        for item in content {
+            if item.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                return true;
+            }
+        }
+    }
+    // OpenAI: choices[*].message.tool_calls is a non-empty array
+    if let Some(choices) = value.get("choices").and_then(|c| c.as_array()) {
+        for choice in choices {
+            if let Some(tool_calls) = choice
+                .get("message")
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(|t| t.as_array())
+            {
+                if !tool_calls.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Writes trajectory verdict metadata into the provided JSON value.
+///
+/// The `recommended_followup` key is included only when `outcome.recommended_followup`
+/// is `Some`.
+pub fn append_trajectory_verdict_metadata(metadata: &mut Value, outcome: &VerdictOutcome) {
+    let mut verdict_obj = json!({
+        "verdict": outcome.verdict.as_str(),
+        "reasons": outcome.reasons,
+        "version": TRAJECTORY_VERDICT_VERSION,
+    });
+    if let Some(followup) = outcome.recommended_followup {
+        verdict_obj["recommended_followup"] = json!(followup);
+    }
+    metadata["trajectory_verdict"] = verdict_obj;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trajectory::verdict::TrajectoryVerdict;
+
+    #[test]
+    fn terminal_finish_reason_end_turn_and_stop_are_true() {
+        assert!(is_terminal_finish_reason(Some("end_turn")));
+        assert!(is_terminal_finish_reason(Some("stop")));
+    }
+
+    #[test]
+    fn terminal_finish_reason_tool_use_and_none_are_false() {
+        assert!(!is_terminal_finish_reason(Some("tool_use")));
+        assert!(!is_terminal_finish_reason(None));
+    }
+
+    #[test]
+    fn response_has_tool_calls_detects_anthropic_tool_use() {
+        let resp = json!({
+            "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "tool_use", "id": "tool1", "name": "Bash", "input": {"command": "ls"}}
+            ]
+        });
+        assert!(response_has_tool_calls(&resp));
+    }
+
+    #[test]
+    fn response_has_tool_calls_detects_openai_tool_calls() {
+        let resp = json!({
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {"id": "call1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}
+                        ]
+                    }
+                }
+            ]
+        });
+        assert!(response_has_tool_calls(&resp));
+    }
+
+    #[test]
+    fn response_has_tool_calls_no_tool_use_returns_false() {
+        let resp = json!({
+            "content": [
+                {"type": "text", "text": "no tools here"}
+            ]
+        });
+        assert!(!response_has_tool_calls(&resp));
+    }
+
+    #[test]
+    fn response_has_tool_calls_openai_empty_tool_calls_returns_false() {
+        let resp = json!({
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "hello",
+                        "tool_calls": []
+                    }
+                }
+            ]
+        });
+        assert!(!response_has_tool_calls(&resp));
+    }
+
+    #[test]
+    fn append_verdict_metadata_omits_followup_when_none() {
+        let mut metadata = json!({});
+        let outcome = VerdictOutcome {
+            verdict: TrajectoryVerdict::Succeeded,
+            reasons: vec!["edited_and_validated"],
+            recommended_followup: None,
+        };
+        append_trajectory_verdict_metadata(&mut metadata, &outcome);
+
+        let v = &metadata["trajectory_verdict"];
+        assert_eq!(v["verdict"], "succeeded");
+        assert_eq!(v["reasons"], json!(["edited_and_validated"]));
+        assert_eq!(v["version"], TRAJECTORY_VERDICT_VERSION);
+        assert!(!v
+            .get("recommended_followup")
+            .map(|f| f.is_string())
+            .unwrap_or(false));
+    }
+
+    #[test]
+    fn append_verdict_metadata_includes_followup_when_some() {
+        let mut metadata = json!({});
+        let outcome = VerdictOutcome {
+            verdict: TrajectoryVerdict::Failed,
+            reasons: vec!["no_edits"],
+            recommended_followup: Some("escalate_strong"),
+        };
+        append_trajectory_verdict_metadata(&mut metadata, &outcome);
+
+        let v = &metadata["trajectory_verdict"];
+        assert_eq!(v["verdict"], "failed");
+        assert_eq!(v["reasons"], json!(["no_edits"]));
+        assert_eq!(v["version"], TRAJECTORY_VERDICT_VERSION);
+        assert_eq!(v["recommended_followup"], "escalate_strong");
+    }
 }

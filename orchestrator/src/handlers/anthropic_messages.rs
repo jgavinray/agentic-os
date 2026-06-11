@@ -308,6 +308,9 @@ pub async fn messages(
             }
         }
     }
+    let trajectory_verdict = trajectory.map(|_| {
+        crate::trajectory::verdict::deterministic_verdict(&trajectory_evidence, &request_policy)
+    });
     let (context_pack_id, context_pack_hash) = pack_context_into_anthropic_req(
         &state,
         &mut req,
@@ -360,6 +363,7 @@ pub async fn messages(
             prepared_attempt.finalizer,
             prepared_attempt.vllm_cache_before,
             capture,
+            trajectory_verdict,
         )
         .await;
     }
@@ -384,6 +388,7 @@ pub async fn messages(
         route,
         context_pack_hash.clone(),
         Some(baseline_arm.as_str().to_string()),
+        trajectory_verdict,
     )
     .await
 }

@@ -18,7 +18,9 @@ pub mod verdict;
 pub mod verdict_store;
 
 pub use events::{
-    context_pack_event, make_request_metadata, model_response_metadata, trajectory_result_event,
+    append_trajectory_verdict_metadata, context_pack_event, is_terminal_finish_reason,
+    make_request_metadata, model_response_metadata, response_has_tool_calls,
+    trajectory_result_event,
 };
 pub use roles::{
     default_role_for_event_type, is_trajectory_participating_event_type, validate_event_role,

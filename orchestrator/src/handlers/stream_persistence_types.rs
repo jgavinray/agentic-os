@@ -24,5 +24,6 @@ pub(crate) struct StreamCompletionPersistence {
     pub(crate) trajectory: Option<crate::trajectory::TrajectoryContext>,
     pub(crate) request_event_id: Option<uuid::Uuid>,
     pub(crate) context_pack_id: Option<uuid::Uuid>,
+    pub(crate) trajectory_verdict: Option<crate::trajectory::verdict::VerdictOutcome>,
     pub(crate) started: Instant,
 }

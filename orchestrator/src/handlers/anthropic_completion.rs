@@ -13,7 +13,7 @@ use crate::handlers_usage::record_success_usage;
 use crate::litellm::{LiteLlmCallFinalizer, RouteSelection};
 use crate::sse::extract_assistant_from_anthropic_response;
 use crate::state::{AppState, TokenUsage};
-use crate::trajectory::TrajectoryContext;
+use crate::trajectory::{verdict::VerdictOutcome, TrajectoryContext};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_anthropic_non_streaming(
@@ -36,6 +36,7 @@ pub(crate) async fn handle_anthropic_non_streaming(
     route: RouteSelection,
     context_pack_hash: Option<String>,
     baseline_arm: Option<String>,
+    trajectory_verdict: Option<VerdictOutcome>,
 ) -> Response {
     let dispatch = match dispatch_anthropic_messages_with_retry(
         state,
@@ -96,6 +97,7 @@ pub(crate) async fn handle_anthropic_non_streaming(
             trajectory,
             request_event_id,
             tool_results,
+            trajectory_verdict,
         )
         .await;
     } else {

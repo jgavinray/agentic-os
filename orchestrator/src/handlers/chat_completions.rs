@@ -316,6 +316,9 @@ pub async fn chat_completions(
             }
         }
     }
+    let trajectory_verdict = trajectory.map(|_| {
+        crate::trajectory::verdict::deterministic_verdict(&trajectory_evidence, &request_policy)
+    });
     let (context_pack_id, context_pack_hash) = pack_context_into_req(
         &state,
         &mut req,
@@ -368,6 +371,7 @@ pub async fn chat_completions(
             prepared_attempt.finalizer,
             prepared_attempt.vllm_cache_before,
             capture,
+            trajectory_verdict,
         )
         .await;
     }
@@ -389,6 +393,7 @@ pub async fn chat_completions(
         prepared_attempt.finalizer,
         prepared_attempt.vllm_cache_before,
         capture,
+        trajectory_verdict,
     )
     .await
 }
