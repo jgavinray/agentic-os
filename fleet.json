@@ -14,7 +14,7 @@
         "zai-org/GLM-5.3-Flash"
       ],
       "family": "glm53_flash",
-      "roles": ["fast", "subagent", "agent", "critic"],
+      "roles": ["fast", "subagent", "coder"],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://192.168.0.43:8020/metrics",
       "max_model_len": 524288,
@@ -40,7 +40,7 @@
         "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       ],
       "family": "deepseek_v41_flash",
-      "roles": ["coder"],
+      "roles": ["agent", "critic"],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://100.99.40.19:18080/metrics",
       "max_model_len": 399342,
