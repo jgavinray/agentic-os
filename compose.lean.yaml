@@ -25,16 +25,15 @@ services:
       context: ./orchestrator
     container_name: agentic-os-orchestrator
     restart: unless-stopped
+    network_mode: host
     depends_on:
       postgres:
         condition: service_healthy
-    ports:
-      - "8088:8088"
     volumes:
       - ./fleet.json:/etc/agentic-os/fleet.json:ro
     environment:
-      DATABASE_URL: postgresql://agent:agentpass@postgres:5432/agentstack
-      CAPTURE_DATABASE_URL: "${CAPTURE_DATABASE_URL:-postgresql://agent:agentpass@postgres:5432/agentstack_capture}"
+      DATABASE_URL: postgresql://agent:agentpass@127.0.0.1:5432/agentstack
+      CAPTURE_DATABASE_URL: "${CAPTURE_DATABASE_URL:-postgresql://agent:agentpass@127.0.0.1:5432/agentstack_capture}"
       FLEET_CONFIG_PATH: "${FLEET_CONFIG_PATH:-/etc/agentic-os/fleet.json}"
       PREFIX_MODE: "${PREFIX_MODE:-strict}"
       STARTUP_BACKFILL_BLOCKING: "${STARTUP_BACKFILL_BLOCKING:-false}"
