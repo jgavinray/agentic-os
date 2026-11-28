@@ -34,6 +34,8 @@ impl PrefixMode {
 pub enum BackendKind {
     #[default]
     Vllm,
+    #[serde(rename = "tensorfold", alias = "tensor_fold")]
+    TensorFold,
     #[serde(rename = "openai", alias = "open_ai")]
     OpenAi,
     #[serde(rename = "litellm", alias = "lite_llm")]
@@ -44,6 +46,7 @@ impl BackendKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Vllm => "vllm",
+            Self::TensorFold => "tensorfold",
             Self::OpenAi => "openai",
             Self::LiteLlm => "litellm",
         }
@@ -79,7 +82,9 @@ impl ModelFamily {
             Self::Glm53Flash
         } else if m.contains("glm-5.3") || m.contains("glm5.3") || m.contains("glm53") {
             Self::Glm53
-        } else if m.contains("deepseek-v4.1")
+        } else if m == "dsv41"
+            || m.contains("dsv41")
+            || m.contains("deepseek-v4.1")
             || m.contains("deepseek-v41")
             || m.contains("deepseek_v41")
             || (m.contains("deepseek") && m.contains("4.1"))
@@ -219,6 +224,8 @@ pub struct BackendConfig {
     pub api_key: String,
     pub model: String,
     #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
     pub family: Option<ModelFamily>,
     #[serde(default)]
     pub roles: Vec<FleetRole>,
@@ -252,6 +259,19 @@ impl BackendConfig {
     pub fn effective_family(&self) -> ModelFamily {
         self.family
             .unwrap_or_else(|| ModelFamily::infer_from_model_name(&self.model))
+    }
+
+    pub fn matches_model_name(&self, requested: &str) -> bool {
+        let needle = requested.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        self.id.eq_ignore_ascii_case(needle)
+            || self.model.eq_ignore_ascii_case(needle)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(needle))
     }
 
     pub fn effective_prefix_mode(&self, global_default: PrefixMode) -> PrefixMode {

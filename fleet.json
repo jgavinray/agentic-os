@@ -1,0 +1,90 @@
+{
+  "default_prefix_mode": "strict",
+  "backends": [
+    {
+      "id": "tensorfold-glm205",
+      "kind": "tensorfold",
+      "base_url": "http://192.168.0.43:8020/v1",
+      "api_key": "local",
+      "model": "GLM-5.3-Flash",
+      "aliases": [
+        "glm205",
+        "glm53-flash",
+        "GLM-5.3-Flash-EXL3-2.05",
+        "zai-org/GLM-5.3-Flash"
+      ],
+      "family": "glm53_flash",
+      "roles": ["fast", "subagent", "agent", "critic"],
+      "prefix_mode": "strict",
+      "vllm_metrics_url": "http://192.168.0.43:8020/metrics",
+      "max_model_len": 524288,
+      "max_prompt_len_fraction": 0.75,
+      "default_temperature": 0.7,
+      "min_temperature": 0.6,
+      "supports_anthropic_messages": true,
+      "enabled": true
+    },
+    {
+      "id": "tensorfold-dsv41-halo1",
+      "kind": "tensorfold",
+      "base_url": "http://100.99.40.19:18080/v1",
+      "api_key": "local",
+      "model": "dsv41",
+      "aliases": [
+        "dsv41-halo1",
+        "deepseek-v41-flash",
+        "DeepSeek-V4.1-Flash",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      ],
+      "family": "deepseek_v41_flash",
+      "roles": ["coder"],
+      "prefix_mode": "strict",
+      "vllm_metrics_url": "http://100.99.40.19:18080/metrics",
+      "max_model_len": 399342,
+      "max_prompt_len_fraction": 0.75,
+      "default_temperature": 0.6,
+      "min_temperature": 0.6,
+      "supports_anthropic_messages": true,
+      "enabled": true
+    },
+    {
+      "id": "tensorfold-glm53",
+      "kind": "tensorfold",
+      "base_url": "http://192.168.0.33:8888/v1",
+      "api_key": "local",
+      "model": "GLM-5.3-EXL3",
+      "aliases": [
+        "glm53",
+        "GLM-5.3",
+        "glm-5.3",
+        "zai-org/GLM-5.3"
+      ],
+      "family": "glm53",
+      "roles": ["heavy"],
+      "prefix_mode": "strict",
+      "vllm_metrics_url": "http://192.168.0.33:8888/metrics",
+      "max_model_len": 499712,
+      "max_prompt_len_fraction": 0.75,
+      "default_temperature": 0.7,
+      "min_temperature": 0.6,
+      "supports_anthropic_messages": false,
+      "enabled": true
+    }
+  ],
+  "risk_profiles": [
+    {
+      "name": "infra_and_concurrency",
+      "path_patterns": ["migrations/**", "kernel/**", "drivers/**", "docker-compose*"],
+      "text_patterns": ["roce", "nccl", "cudagraph", "spinlock", "drop table", "rm -rf"],
+      "min_role": "agent",
+      "min_effort": "high"
+    },
+    {
+      "name": "security_and_auth",
+      "path_patterns": ["auth.rs", "policy/**", "secrets/**"],
+      "text_patterns": ["credential", "token", "privilege", "cve", "exploit"],
+      "min_role": "heavy",
+      "min_effort": "high"
+    }
+  ]
+}
