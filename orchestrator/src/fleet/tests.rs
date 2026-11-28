@@ -498,9 +498,49 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
         .unwrap()
         .unwrap();
     assert!(anthropic_heavy.backend.supports_anthropic_messages);
-    assert_eq!(anthropic_heavy.backend.id, "tensorfold-glm205");
+    assert_eq!(anthropic_heavy.backend.id, "tensorfold-dsv41-halo1");
 
-    // Coder alias (`deepseek-v41-flash`) resolves to tensorfold-dsv41-halo1 on both endpoints.
+    // `auto` coding/implement prompt routes to primary worker (GLM-5.3-Flash).
+    let auto_coder = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "implement binary search in src/search.rs",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(auto_coder.backend.id, "tensorfold-glm205");
+    assert_eq!(auto_coder.backend.model, "GLM-5.3-Flash");
+    assert_eq!(auto_coder.role, FleetRole::Coder);
+
+    // `auto` debug/plan/critic prompt routes to critic/agent tier (dsv41).
+    let auto_critic = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "debug deadlock in async stream",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(auto_critic.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(auto_critic.backend.model, "dsv41");
+    assert_eq!(auto_critic.role, FleetRole::Agent);
+
+    // Explicit critic alias (`deepseek-v41-flash`) resolves to tensorfold-dsv41-halo1 on both endpoints.
     let coder = router
         .resolve(&RouteRequest {
             requested_model: Some("deepseek-v41-flash"),

@@ -88,11 +88,12 @@ fn extract_real_text_from_content(content: &Value) -> String {
 
 pub(crate) fn strip_system_reminders(text: &str) -> String {
     let without_reminders = strip_xml_tag_block(text, "<system-reminder>", "</system-reminder>");
-    strip_xml_tag_block(
+    let without_injections = strip_xml_tag_block(
         &without_reminders,
         "<system-injection>",
         "</system-injection>",
-    )
+    );
+    strip_xml_tag_block(&without_injections, "<system-notice>", "</system-notice>")
 }
 
 fn strip_xml_tag_block(text: &str, open_tag: &str, close_tag: &str) -> String {
@@ -240,6 +241,10 @@ mod tests {
                         },
                         {
                             "type": "text",
+                            "text": "<system-notice>\nBackground job bg_1 completed.\n</system-notice>"
+                        },
+                        {
+                            "type": "text",
                             "text": "Please continue"
                         }
                     ]
@@ -253,6 +258,7 @@ mod tests {
             "Implement a binary search helper in src/search.rs"
         );
         assert!(!extracted.contains("8192-token"));
+        assert!(!extracted.contains("bg_1"));
         assert_eq!(
             extract_first_real_user_text(&req),
             "Implement a binary search helper in src/search.rs"
