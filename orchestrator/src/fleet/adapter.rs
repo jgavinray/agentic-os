@@ -39,9 +39,13 @@ pub fn apply_model_adapter(
         }
     }
 
-    // TensorFold's Anthropic `/v1/messages` sampler requires `top_k` in 1..=56
-    // whenever sampling with temperature > 0 (missing `top_k` is treated as off).
-    if is_anthropic_endpoint {
+    // TensorFold's native sampler requires `top_k` in 1..=56 whenever sampling
+    // with temperature > 0 (missing `top_k` is treated as off on both OpenAI
+    // chat/completions for dsv41 and Anthropic /v1/messages).
+    let apply_top_k = backend.default_top_k.is_some()
+        || backend.max_top_k.is_some()
+        || (is_anthropic_endpoint && backend.kind == BackendKind::TensorFold);
+    if apply_top_k {
         let effective_temp = req
             .get("temperature")
             .and_then(Value::as_f64)

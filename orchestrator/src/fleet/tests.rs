@@ -534,6 +534,7 @@ fn adapter_handles_tensorfold_dsv41_effort_and_anthropic_top_k() {
         PrefixMode::Strict,
     );
     assert_eq!(openai_req["reasoning_effort"], "high");
+    assert_eq!(openai_req["top_k"], 40);
     assert!(openai_req.get("chat_template_kwargs").is_none());
 
     // Anthropic endpoint on TensorFold injects top_k in 1..=56 when temperature > 0.
