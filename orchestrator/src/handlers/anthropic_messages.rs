@@ -210,6 +210,9 @@ pub async fn messages(
         effective_prefix_mode,
         sanitize_for_litellm,
     );
+    // Strip any previously emitted `[agentic-os]` thinking lines from echoed
+    // assistant messages so Claude Code / Anthropic history stays clean and KV-safe.
+    crate::live_status::strip_agentic_status_from_messages(&mut req);
     if let Some(target) = fleet_target.as_ref() {
         crate::fleet::apply_model_adapter(
             &mut req,
@@ -406,6 +409,10 @@ pub async fn messages(
     )
     .await;
 
+    let emit_reasoning_status = crate::live_status::should_emit_reasoning_status(
+        &headers,
+        state.stream_status_in_reasoning,
+    );
     let feedback_meta = if let Some(target) = fleet_target.as_ref() {
         crate::live_status::StreamFeedbackMeta {
             backend_id: target.backend.id.clone(),
@@ -419,7 +426,7 @@ pub async fn messages(
                 .escalated
                 .then(|| target.escalation.reason.clone()),
             estimated_prompt_tokens: Some(target.estimated_prompt_tokens),
-            emit_reasoning_status: false,
+            emit_reasoning_status,
         }
     } else {
         crate::live_status::StreamFeedbackMeta {
@@ -433,7 +440,7 @@ pub async fn messages(
             escalated: false,
             escalation_reason: None,
             estimated_prompt_tokens: Some(crate::fleet::estimate_prompt_tokens(&req)),
-            emit_reasoning_status: false,
+            emit_reasoning_status,
         }
     };
     let live_guard = state.live_status.begin_request(
@@ -504,4 +511,23 @@ pub async fn messages(
         live_guard.fail(Some(format!("http_{}", response.status().as_u16())));
     }
     response
+}
+
+/// Fast local heuristic `/v1/messages/count_tokens` endpoint so Claude Code
+/// context-budget probes succeed cleanly without 404s or an upstream round trip.
+#[tracing::instrument(name = "handler.count_tokens", skip(state, headers, payload))]
+pub async fn count_tokens(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Json(payload): axum::Json<Value>,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return anthropic::error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid or missing API key",
+        );
+    }
+    let input_tokens = crate::fleet::estimate_prompt_tokens(&payload);
+    axum::Json(serde_json::json!({ "input_tokens": input_tokens })).into_response()
 }
