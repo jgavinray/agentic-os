@@ -43,6 +43,8 @@ pub struct StartupConfig {
     pub startup_backfill_blocking: bool,
     pub prefix_mode: crate::fleet::PrefixMode,
     pub fleet_config: crate::fleet::FleetConfig,
+    pub stream_heartbeat_interval_ms: u64,
+    pub stream_status_in_reasoning: bool,
 }
 
 pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
@@ -143,6 +145,15 @@ pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
         embed_model_path: startup_env::optional_trimmed_env("EMBED_MODEL_PATH"),
         startup_backfill_blocking: startup_env::bool_env("STARTUP_BACKFILL_BLOCKING", false),
         prefix_mode,
+        stream_heartbeat_interval_ms: startup_env::parsed_env_min(
+            "STREAM_HEARTBEAT_INTERVAL_MS",
+            2000,
+            250,
+        ),
+        stream_status_in_reasoning: startup_env::bool_env(
+            "STREAM_STATUS_IN_REASONING",
+            !fleet_config.is_empty(),
+        ),
         fleet_config,
     })
 }

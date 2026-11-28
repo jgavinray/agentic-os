@@ -114,6 +114,22 @@ pub async fn validations(
         }
     }
     if !event_ids.is_empty() {
+        state.live_status.publish(crate::live_status::LiveEvent {
+            timestamp: chrono::Utc::now(),
+            kind: "validation_recorded".to_string(),
+            request_id: ctx.trajectory.map(|t| t.trajectory_id),
+            repo: req.repo.clone(),
+            task: req.task.clone(),
+            endpoint: "v1/validations".to_string(),
+            backend_id: None,
+            model: None,
+            role: None,
+            effort: None,
+            escalated: false,
+            estimated_prompt_tokens: None,
+            elapsed_ms: None,
+            detail: Some(format!("events={}", event_ids.len())),
+        });
         spawn_feature_extraction(
             &state,
             &req.repo,

@@ -58,7 +58,9 @@ pub use crate::routes::checkpoints::checkpoint;
 pub use crate::routes::context::{context_artifacts, register_context_artifact};
 pub use crate::routes::harness::{harness_guardrail, harness_outcome, litellm_callback_payload};
 pub use crate::routes::health::{health, health_live, health_ready, list_models};
-pub use crate::routes::observability::{cache_stats, metrics, metrics_json};
+pub use crate::routes::observability::{
+    cache_stats, events_stream, metrics, metrics_json, status_live,
+};
 pub use crate::routes::search::search;
 pub use crate::routes::sessions::{append_event, start_session};
 pub use crate::routes::tools::authorize_tool;

@@ -25,6 +25,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router, anyhow::Error> {
         .route("/tools/authorize", post(handlers::authorize_tool))
         .route("/sessions/start", post(handlers::start_session))
         .route("/events/append", post(handlers::append_event))
+        .route("/events/stream", get(handlers::events_stream))
+        .route("/status/live", get(handlers::status_live))
         .route("/harness/guardrail", post(handlers::harness_guardrail))
         .route("/harness/outcomes", post(handlers::harness_outcome))
         .route(
