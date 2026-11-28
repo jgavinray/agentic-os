@@ -61,6 +61,19 @@ pub async fn validations(
         },
     };
 
+    let resolved_trajectory_id = if state.trajectory_capture_enabled {
+        match req.trajectory_id {
+            Some(tid) => Some(tid),
+            None => db::latest_trajectory_event_for_session(&state.pool, &session_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|event| event.trajectory_id),
+        }
+    } else {
+        None
+    };
+
     let ctx = crate::execution_feedback::ExecutionEventContext {
         session_id,
         repo: req.repo.clone(),
@@ -68,15 +81,12 @@ pub async fn validations(
         actor: req.actor.clone().unwrap_or_else(|| "validator".to_string()),
         correlation_id: req.correlation_id.unwrap_or_else(uuid::Uuid::new_v4),
         parent_event_id: req.parent_event_id,
-        trajectory: if state.trajectory_capture_enabled {
-            req.trajectory_id
-                .map(|trajectory_id| crate::trajectory::TrajectoryContext {
-                    trajectory_id,
-                    attempt_index: req.attempt_index.unwrap_or(1),
-                })
-        } else {
-            None
-        },
+        trajectory: resolved_trajectory_id.map(|trajectory_id| {
+            crate::trajectory::TrajectoryContext {
+                trajectory_id,
+                attempt_index: req.attempt_index.unwrap_or(1),
+            }
+        }),
     };
     let events = match crate::execution_feedback::events_for_validation_report(&ctx, &req) {
         Ok(events) => events,
