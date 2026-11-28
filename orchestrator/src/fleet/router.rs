@@ -139,6 +139,14 @@ impl FleetRouter {
     }
 
     pub fn resolve(&self, req: &RouteRequest<'_>) -> Result<Option<ResolvedTarget>, KvGuardError> {
+        self.resolve_with_load(req, &HashMap::new())
+    }
+
+    pub fn resolve_with_load(
+        &self,
+        req: &RouteRequest<'_>,
+        in_flight: &HashMap<String, usize>,
+    ) -> Result<Option<ResolvedTarget>, KvGuardError> {
         let enabled = self.enabled_backends();
         if enabled.is_empty() {
             return Ok(None);
@@ -207,49 +215,107 @@ impl FleetRouter {
             }
         }
 
-        // 3. Role-based selection with fallback order, preferring healthy backends that fit KV guard.
-        let mut best_fit: Option<&BackendConfig> = None;
+        // 3. Role-based selection with fallback order, preferring healthy backends that fit KV guard
+        //    and balancing shared roles across whichever backend has fewer in-flight requests.
+        let previous_sticky = if escalation.break_sticky_affinity {
+            req.trajectory_id.and_then(|tid| self.get_sticky(tid))
+        } else {
+            None
+        };
+
+        let mut chosen: Option<&BackendConfig> = None;
+        let mut busy_spillover = false;
         let mut first_role_candidate: Option<&BackendConfig> = None;
 
         for role in escalation.role.fallback_order() {
-            for backend in &enabled {
-                if !backend.roles.contains(role) {
-                    continue;
-                }
-                if first_role_candidate.is_none() {
-                    first_role_candidate = Some(backend);
-                }
-                if !self.is_healthy(&backend.id) {
-                    continue;
-                }
-                if req.is_anthropic_endpoint
-                    && !backend.supports_anthropic_messages
-                    && backend.kind != BackendKind::LiteLlm
-                {
-                    // Prefer endpoints that natively speak Anthropic /v1/messages when available.
-                    continue;
-                }
-                if backend_fits_prompt(backend, estimated_tokens) {
-                    best_fit = Some(backend);
-                    break;
-                }
+            if escalation.break_sticky_affinity
+                && escalation.escalated
+                && role.tier_rank() < escalation.role.tier_rank()
+            {
+                // During upward escalation, try equal/higher tiers before falling back to lower tiers.
+                continue;
             }
-            if best_fit.is_some() {
-                break;
+            let candidates: Vec<&BackendConfig> = enabled
+                .iter()
+                .copied()
+                .filter(|backend| {
+                    if !backend.roles.contains(role) {
+                        return false;
+                    }
+                    if first_role_candidate.is_none() {
+                        first_role_candidate = Some(backend);
+                    }
+                    self.is_healthy(&backend.id)
+                        && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
+                        && backend_fits_prompt(backend, estimated_tokens)
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
             }
+
+            let pool: Vec<&BackendConfig> = if let Some(ref prev) = previous_sticky {
+                let non_prev: Vec<&BackendConfig> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|b| &b.id != prev)
+                    .collect();
+                if non_prev.is_empty() {
+                    // Wait for higher tier in fallback_order instead of staying stuck on `prev`.
+                    continue;
+                }
+                non_prev
+            } else {
+                candidates
+            };
+
+            let primary_id = &pool[0].id;
+            // `min_by_key` returns the first minimum, preserving config order on ties.
+            let selected = *pool
+                .iter()
+                .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
+                .expect("non-empty candidate pool");
+            busy_spillover = &selected.id != primary_id;
+            chosen = Some(selected);
+            break;
         }
 
-        // Relax Anthropic-native filter if no Anthropic-native backend matched, or fall back to any healthy backend.
-        let chosen = best_fit
+        // Relax Anthropic-native / tier-floor filters if no strict candidate matched, or fall back to any healthy backend.
+        let chosen = chosen
             .or_else(|| {
                 for role in escalation.role.fallback_order() {
-                    for backend in &enabled {
-                        if backend.roles.contains(role)
-                            && self.is_healthy(&backend.id)
-                            && backend_fits_prompt(backend, estimated_tokens)
-                        {
-                            return Some(*backend);
+                    let candidates: Vec<&BackendConfig> = enabled
+                        .iter()
+                        .copied()
+                        .filter(|backend| {
+                            backend.roles.contains(role)
+                                && self.is_healthy(&backend.id)
+                                && backend_fits_prompt(backend, estimated_tokens)
+                        })
+                        .collect();
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    let pool: Vec<&BackendConfig> = if let Some(ref prev) = previous_sticky {
+                        let non_prev: Vec<&BackendConfig> = candidates
+                            .iter()
+                            .copied()
+                            .filter(|b| &b.id != prev)
+                            .collect();
+                        if non_prev.is_empty() {
+                            candidates
+                        } else {
+                            non_prev
                         }
+                    } else {
+                        candidates
+                    };
+                    if let Some(best) = pool
+                        .iter()
+                        .copied()
+                        .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
+                    {
+                        return Some(best);
                     }
                 }
                 None
@@ -258,7 +324,8 @@ impl FleetRouter {
                 enabled
                     .iter()
                     .copied()
-                    .find(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
+                    .filter(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
+                    .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
             })
             .or(first_role_candidate)
             .or_else(|| enabled.first().copied());
@@ -269,6 +336,8 @@ impl FleetRouter {
 
         let reason = if escalation.escalated {
             format!("fleet_role_escalated:{}", escalation.reason)
+        } else if busy_spillover {
+            format!("fleet_role:{}:busy_spillover", escalation.role.as_str())
         } else {
             format!("fleet_role:{}", escalation.role.as_str())
         };

@@ -304,6 +304,19 @@ impl LiveStatusHub {
         }
     }
 
+    /// Count currently active (prefill + streaming) requests per backend ID for busy-aware routing.
+    pub fn in_flight_counts(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        if let Ok(active) = self.active.read() {
+            for entry in active.values() {
+                if let Some(backend_id) = entry.backend_id.as_ref() {
+                    *counts.entry(backend_id.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    }
+
     pub fn snapshot(&self, repo_filter: Option<&str>) -> LiveStatusSnapshot {
         let now = Instant::now();
         let active_requests: Vec<ActiveRequestView> = self

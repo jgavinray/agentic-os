@@ -133,18 +133,22 @@ pub async fn messages(
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
     let sticky_key =
         crate::proxy_support::conversation_sticky_key(&payload).or(active_trajectory_id);
-    let fleet_target = match state.fleet.resolve(&crate::fleet::RouteRequest {
-        requested_model: Some(&model),
-        explicit_backend_id,
-        trajectory_id: sticky_key,
-        user_content: &user_content,
-        intent: Some(request_classification.intent),
-        recommended_route: Some(request_classification.recommended_route),
-        base_effort,
-        signals: &trajectory_signals,
-        payload: &payload,
-        is_anthropic_endpoint: true,
-    }) {
+    let in_flight = state.live_status.in_flight_counts();
+    let fleet_target = match state.fleet.resolve_with_load(
+        &crate::fleet::RouteRequest {
+            requested_model: Some(&model),
+            explicit_backend_id,
+            trajectory_id: sticky_key,
+            user_content: &user_content,
+            intent: Some(request_classification.intent),
+            recommended_route: Some(request_classification.recommended_route),
+            base_effort,
+            signals: &trajectory_signals,
+            payload: &payload,
+            is_anthropic_endpoint: true,
+        },
+        &in_flight,
+    ) {
         Ok(target) => target,
         Err(kv_err) => {
             tracing::warn!(
