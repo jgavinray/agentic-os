@@ -48,9 +48,13 @@ pub(crate) async fn persist_exchange_with_correlation(
                 "negative feedback detected - storing failed_attempt event"
             );
             let req = make_req("failed_attempt", "user", user_content, None, None);
-            if let Err(e) =
-                db::append_event_from_request(&state.pool, &state.embedder, &state.qdrant_url, &req)
-                    .await
+            if let Err(e) = db::append_event_from_request(
+                &state.pool,
+                state.embedder.as_deref(),
+                state.qdrant_url.as_deref(),
+                &req,
+            )
+            .await
             {
                 tracing::warn!(target: "sentiment", "failed to store failed_attempt event: {e}");
             }
@@ -72,8 +76,8 @@ pub(crate) async fn persist_exchange_with_correlation(
         for attempt in 0u32..3 {
             match db::append_event_from_request(
                 &state.pool,
-                &state.embedder,
-                &state.qdrant_url,
+                state.embedder.as_deref(),
+                state.qdrant_url.as_deref(),
                 &req,
             )
             .await

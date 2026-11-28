@@ -1,0 +1,405 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+use crate::fleet::adapter::estimate_prompt_tokens;
+use crate::fleet::config::{
+    BackendConfig, BackendKind, FleetConfig, FleetRole, PrefixMode, ReasoningEffort,
+};
+use crate::fleet::escalation::{evaluate_escalation, EscalationDecision, TrajectorySignals};
+use crate::request_classification_types::{RecommendedRoute, RequestIntent};
+
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_STICKY_ENTRIES: usize = 2048;
+
+#[derive(Clone, Debug)]
+struct StickyRoute {
+    backend_id: String,
+    last_used: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteRequest<'a> {
+    pub requested_model: Option<&'a str>,
+    pub explicit_backend_id: Option<&'a str>,
+    pub trajectory_id: Option<Uuid>,
+    pub user_content: &'a str,
+    pub intent: Option<RequestIntent>,
+    pub recommended_route: Option<RecommendedRoute>,
+    pub base_effort: ReasoningEffort,
+    pub signals: &'a TrajectorySignals,
+    pub payload: &'a serde_json::Value,
+    pub is_anthropic_endpoint: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedTarget {
+    pub backend: BackendConfig,
+    pub prefix_mode: PrefixMode,
+    pub role: FleetRole,
+    pub effort: ReasoningEffort,
+    pub selection_reason: String,
+    pub escalation: EscalationDecision,
+    pub estimated_prompt_tokens: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct KvGuardError {
+    pub backend_id: String,
+    pub estimated_prompt_tokens: usize,
+    pub max_safe_prompt_tokens: usize,
+}
+
+impl std::fmt::Display for KvGuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "prompt (~{} tokens) exceeds safe KV/context guard ({} tokens) on backend '{}'",
+            self.estimated_prompt_tokens, self.max_safe_prompt_tokens, self.backend_id
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct FleetRouter {
+    config: Arc<FleetConfig>,
+    global_prefix_mode: PrefixMode,
+    sticky: Arc<RwLock<HashMap<Uuid, StickyRoute>>>,
+    circuits: Arc<RwLock<HashMap<String, CircuitState>>>,
+}
+
+impl FleetRouter {
+    pub fn new(config: FleetConfig, global_prefix_mode: PrefixMode) -> Self {
+        let effective_prefix = config.default_prefix_mode.unwrap_or(global_prefix_mode);
+        Self {
+            config: Arc::new(config),
+            global_prefix_mode: effective_prefix,
+            sticky: Arc::new(RwLock::new(HashMap::new())),
+            circuits: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.config.is_empty()
+    }
+
+    pub fn global_prefix_mode(&self) -> PrefixMode {
+        self.global_prefix_mode
+    }
+
+    pub fn backends(&self) -> &[BackendConfig] {
+        &self.config.backends
+    }
+
+    pub fn enabled_backends(&self) -> Vec<&BackendConfig> {
+        self.config.backends.iter().filter(|b| b.enabled).collect()
+    }
+
+    pub fn record_success(&self, backend_id: &str) {
+        if let Ok(mut circuits) = self.circuits.write() {
+            if let Some(entry) = circuits.get_mut(backend_id) {
+                entry.consecutive_failures = 0;
+                entry.open_until = None;
+            }
+        }
+    }
+
+    pub fn record_failure(&self, backend_id: &str) {
+        if let Ok(mut circuits) = self.circuits.write() {
+            let entry = circuits.entry(backend_id.to_string()).or_default();
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if entry.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+                entry.open_until = Some(Instant::now() + CIRCUIT_COOLDOWN);
+                tracing::warn!(
+                    backend_id,
+                    failures = entry.consecutive_failures,
+                    cooldown_secs = CIRCUIT_COOLDOWN.as_secs(),
+                    "fleet backend circuit breaker opened"
+                );
+            }
+        }
+    }
+
+    pub fn is_healthy(&self, backend_id: &str) -> bool {
+        let Ok(circuits) = self.circuits.read() else {
+            return true;
+        };
+        match circuits.get(backend_id).and_then(|c| c.open_until) {
+            Some(until) => Instant::now() >= until,
+            None => true,
+        }
+    }
+
+    pub fn resolve(&self, req: &RouteRequest<'_>) -> Result<Option<ResolvedTarget>, KvGuardError> {
+        let enabled = self.enabled_backends();
+        if enabled.is_empty() {
+            return Ok(None);
+        }
+
+        let estimated_tokens = estimate_prompt_tokens(req.payload);
+        let base_role = infer_base_role(req.requested_model, req.intent, req.recommended_route);
+        let matched_profiles = self.config.matching_risk_profiles(req.user_content);
+        let escalation =
+            evaluate_escalation(base_role, req.base_effort, req.signals, &matched_profiles);
+
+        // 1. Explicit backend override via header (`x-agent-backend`) or exact backend id / model name.
+        if let Some(explicit_id) = req.explicit_backend_id {
+            if let Some(backend) = enabled.iter().copied().find(|b| b.id == explicit_id) {
+                return self.finalize_target(
+                    backend,
+                    &enabled,
+                    estimated_tokens,
+                    escalation,
+                    req.trajectory_id,
+                    "explicit_backend_header",
+                );
+            }
+        }
+        if let Some(requested_model) = req.requested_model {
+            if let Some(backend) = enabled
+                .iter()
+                .copied()
+                .find(|b| b.id == requested_model || b.model == requested_model)
+            {
+                if !escalation.break_sticky_affinity {
+                    return self.finalize_target(
+                        backend,
+                        &enabled,
+                        estimated_tokens,
+                        escalation,
+                        req.trajectory_id,
+                        "exact_model_match",
+                    );
+                }
+            }
+        }
+
+        // 2. Trajectory-sticky affinity (preserve warm KV cache unless escalation broke affinity).
+        if !escalation.break_sticky_affinity {
+            if let Some(trajectory_id) = req.trajectory_id {
+                if let Some(sticky_id) = self.get_sticky(trajectory_id) {
+                    if let Some(backend) = enabled.iter().copied().find(|b| b.id == sticky_id) {
+                        if self.is_healthy(&backend.id)
+                            && backend_fits_prompt(backend, estimated_tokens)
+                        {
+                            return self.finalize_target(
+                                backend,
+                                &enabled,
+                                estimated_tokens,
+                                escalation,
+                                Some(trajectory_id),
+                                "trajectory_sticky_affinity",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Role-based selection with fallback order, preferring healthy backends that fit KV guard.
+        let mut best_fit: Option<&BackendConfig> = None;
+        let mut first_role_candidate: Option<&BackendConfig> = None;
+
+        for role in escalation.role.fallback_order() {
+            for backend in &enabled {
+                if !backend.roles.contains(role) {
+                    continue;
+                }
+                if first_role_candidate.is_none() {
+                    first_role_candidate = Some(backend);
+                }
+                if !self.is_healthy(&backend.id) {
+                    continue;
+                }
+                if req.is_anthropic_endpoint
+                    && !backend.supports_anthropic_messages
+                    && backend.kind != BackendKind::LiteLlm
+                {
+                    // Prefer endpoints that natively speak Anthropic /v1/messages when available.
+                    continue;
+                }
+                if backend_fits_prompt(backend, estimated_tokens) {
+                    best_fit = Some(backend);
+                    break;
+                }
+            }
+            if best_fit.is_some() {
+                break;
+            }
+        }
+
+        // Relax Anthropic-native filter if no Anthropic-native backend matched, or fall back to any healthy backend.
+        let chosen = best_fit
+            .or_else(|| {
+                for role in escalation.role.fallback_order() {
+                    for backend in &enabled {
+                        if backend.roles.contains(role)
+                            && self.is_healthy(&backend.id)
+                            && backend_fits_prompt(backend, estimated_tokens)
+                        {
+                            return Some(*backend);
+                        }
+                    }
+                }
+                None
+            })
+            .or_else(|| {
+                enabled
+                    .iter()
+                    .copied()
+                    .find(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
+            })
+            .or(first_role_candidate)
+            .or_else(|| enabled.first().copied());
+
+        let Some(backend) = chosen else {
+            return Ok(None);
+        };
+
+        let reason = if escalation.escalated {
+            format!("fleet_role_escalated:{}", escalation.reason)
+        } else {
+            format!("fleet_role:{}", escalation.role.as_str())
+        };
+
+        self.finalize_target(
+            backend,
+            &enabled,
+            estimated_tokens,
+            escalation,
+            req.trajectory_id,
+            &reason,
+        )
+    }
+
+    fn finalize_target(
+        &self,
+        backend: &BackendConfig,
+        enabled: &[&BackendConfig],
+        estimated_tokens: usize,
+        escalation: EscalationDecision,
+        trajectory_id: Option<Uuid>,
+        reason: &str,
+    ) -> Result<Option<ResolvedTarget>, KvGuardError> {
+        let selected = if backend_fits_prompt(backend, estimated_tokens) {
+            backend
+        } else if let Some(spillover) = enabled
+            .iter()
+            .copied()
+            .find(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
+        {
+            tracing::warn!(
+                original_backend = %backend.id,
+                spillover_backend = %spillover.id,
+                estimated_tokens,
+                "prompt exceeded backend KV guard; spilling over to backend with headroom"
+            );
+            spillover
+        } else {
+            return Err(KvGuardError {
+                backend_id: backend.id.clone(),
+                estimated_prompt_tokens: estimated_tokens,
+                max_safe_prompt_tokens: backend.max_safe_prompt_tokens().unwrap_or(0),
+            });
+        };
+
+        if let Some(tid) = trajectory_id {
+            self.set_sticky(tid, &selected.id);
+        }
+
+        let prefix_mode = selected.effective_prefix_mode(self.global_prefix_mode);
+        let role = escalation.role;
+        let effort = escalation.effort;
+
+        Ok(Some(ResolvedTarget {
+            backend: selected.clone(),
+            prefix_mode,
+            role,
+            effort,
+            selection_reason: reason.to_string(),
+            escalation,
+            estimated_prompt_tokens: estimated_tokens,
+        }))
+    }
+
+    pub fn pin_sticky(&self, trajectory_id: Uuid, backend_id: &str) {
+        self.set_sticky(trajectory_id, backend_id);
+    }
+
+    fn get_sticky(&self, trajectory_id: Uuid) -> Option<String> {
+        let mut sticky = self.sticky.write().ok()?;
+        let entry = sticky.get_mut(&trajectory_id)?;
+        entry.last_used = Instant::now();
+        Some(entry.backend_id.clone())
+    }
+
+    fn set_sticky(&self, trajectory_id: Uuid, backend_id: &str) {
+        let Ok(mut sticky) = self.sticky.write() else {
+            return;
+        };
+        if sticky.len() >= MAX_STICKY_ENTRIES && !sticky.contains_key(&trajectory_id) {
+            // Evict the oldest sticky entry to keep memory bounded.
+            if let Some(oldest_key) = sticky
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k)
+            {
+                sticky.remove(&oldest_key);
+            }
+        }
+        sticky.insert(
+            trajectory_id,
+            StickyRoute {
+                backend_id: backend_id.to_string(),
+                last_used: Instant::now(),
+            },
+        );
+    }
+}
+
+fn backend_fits_prompt(backend: &BackendConfig, estimated_tokens: usize) -> bool {
+    match backend.max_safe_prompt_tokens() {
+        Some(limit) => estimated_tokens <= limit,
+        None => true,
+    }
+}
+
+fn infer_base_role(
+    requested_model: Option<&str>,
+    intent: Option<RequestIntent>,
+    recommended_route: Option<RecommendedRoute>,
+) -> FleetRole {
+    // 1. Honor Claude tier aliases dynamically against the fleet.
+    if let Some(model) = requested_model {
+        let lower = model.to_ascii_lowercase();
+        if lower.contains("opus") {
+            return FleetRole::Heavy;
+        }
+        if lower.contains("haiku") {
+            return FleetRole::Fast;
+        }
+        if lower.contains("sonnet") {
+            return FleetRole::Coder;
+        }
+    }
+
+    // 2. Map classification route + intent onto fleet roles.
+    match (recommended_route, intent) {
+        (Some(RecommendedRoute::StrongLocalModel), _) => FleetRole::Heavy,
+        (_, Some(RequestIntent::Explain | RequestIntent::Summarize | RequestIntent::Classify)) => {
+            FleetRole::Fast
+        }
+        (_, Some(RequestIntent::Debug | RequestIntent::Plan)) => FleetRole::Agent,
+        (_, Some(RequestIntent::Implement | RequestIntent::ModifyConfig)) => FleetRole::Coder,
+        (Some(RecommendedRoute::SmallLocalModel), _) => FleetRole::Fast,
+        _ => FleetRole::Coder,
+    }
+}

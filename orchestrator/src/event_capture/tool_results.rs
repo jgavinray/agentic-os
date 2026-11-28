@@ -33,8 +33,8 @@ pub(crate) fn capture_tool_results_background(
             for event in crate::execution_feedback::events_for_tool_result(&ctx, &result) {
                 if let Err(e) = db::append_execution_event(
                     &state.pool,
-                    &state.embedder,
-                    &state.qdrant_url,
+                    state.embedder.as_deref(),
+                    state.qdrant_url.as_deref(),
                     event,
                 )
                 .await

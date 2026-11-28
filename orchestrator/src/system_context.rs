@@ -65,3 +65,65 @@ pub(crate) fn inject_system_context_anthropic(payload: &mut Value, context: &str
     }
     payload["system"] = Value::Array(blocks);
 }
+
+/// Prefix-cache-safe dynamic guidance injection for OpenAI-shaped requests.
+/// Appends to the *last* user message instead of mutating `system`, keeping
+/// `system`, `tools`, and all prior conversation turns byte-identical.
+pub(crate) fn append_user_tail_context_openai(payload: &mut Value, guidance: &str) {
+    if guidance.trim().is_empty() {
+        return;
+    }
+    let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(last_user) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        match last_user.get_mut("content") {
+            Some(Value::String(existing)) => {
+                *existing = format!("{existing}\n\n{guidance}");
+            }
+            Some(Value::Array(parts)) => {
+                parts.push(serde_json::json!({"type": "text", "text": guidance}));
+            }
+            _ => {
+                last_user["content"] = Value::String(guidance.to_string());
+            }
+        }
+    }
+}
+
+/// Prefix-cache-safe dynamic guidance injection for Anthropic-shaped requests.
+/// Appends a text block to the *last* user message instead of mutating `system`.
+pub(crate) fn append_user_tail_context_anthropic(payload: &mut Value, guidance: &str) {
+    if guidance.trim().is_empty() {
+        return;
+    }
+    let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(last_user) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        match last_user.get_mut("content") {
+            Some(Value::String(existing)) => {
+                let prev = existing.clone();
+                last_user["content"] = Value::Array(vec![
+                    anthropic_text_block(prev),
+                    anthropic_text_block(guidance.to_string()),
+                ]);
+            }
+            Some(Value::Array(blocks)) => {
+                blocks.push(anthropic_text_block(guidance.to_string()));
+            }
+            _ => {
+                last_user["content"] =
+                    Value::Array(vec![anthropic_text_block(guidance.to_string())]);
+            }
+        }
+    }
+}

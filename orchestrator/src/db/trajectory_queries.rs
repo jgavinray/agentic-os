@@ -147,3 +147,107 @@ pub async fn idle_trajectory_ids(
     crate::telemetry::record_db_query("idle_trajectory_ids", started.elapsed(), result.is_ok());
     result
 }
+
+/// Inspect recent validation and tool-authorization events for a trajectory (or
+/// fallback to the latest trajectory in the session) to drive deterministic
+/// backend escalation without an LLM call.
+pub async fn recent_trajectory_signals(
+    pool: &Pool,
+    session_id: Option<&str>,
+    trajectory_id: Option<Uuid>,
+) -> Result<(Option<Uuid>, crate::fleet::TrajectorySignals), anyhow::Error> {
+    let resolved_tid = match trajectory_id {
+        Some(tid) => Some(tid),
+        None => match session_id {
+            Some(sid) => latest_trajectory_event_for_session(pool, sid)
+                .await?
+                .and_then(|event| event.trajectory_id),
+            None => None,
+        },
+    };
+    let Some(tid) = resolved_tid else {
+        return Ok((None, crate::fleet::TrajectorySignals::default()));
+    };
+
+    let started = std::time::Instant::now();
+    let result = async {
+        let conn = pool.get().await?;
+        let rows = conn
+            .query(
+                "SELECT event_type, metadata
+                 FROM agent_events
+                 WHERE trajectory_id = $1
+                   AND event_type IN (
+                       'validation_result',
+                       'test_result',
+                       'compile_result',
+                       'lint_result',
+                       'tool_authorization_decision'
+                   )
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 32",
+                &[&tid],
+            )
+            .await?;
+
+        let mut consecutive_validation_failures: u32 = 0;
+        let mut validation_streak_open = true;
+        let mut policy_denials: u32 = 0;
+        let mut last_failure_signature: Option<String> = None;
+
+        for row in rows {
+            let event_type: String = row.get("event_type");
+            let metadata: serde_json::Value = row.get("metadata");
+
+            if event_type == "tool_authorization_decision" {
+                let decision = metadata
+                    .get("decision")
+                    .or_else(|| metadata.pointer("/tool_authorization/decision"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if matches!(decision, "deny" | "terminate") {
+                    policy_denials = policy_denials.saturating_add(1);
+                }
+                continue;
+            }
+
+            if validation_streak_open {
+                let passed = metadata
+                    .get("success")
+                    .or_else(|| metadata.get("pass"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if passed {
+                    validation_streak_open = false;
+                } else {
+                    consecutive_validation_failures =
+                        consecutive_validation_failures.saturating_add(1);
+                    if last_failure_signature.is_none() {
+                        last_failure_signature = metadata
+                            .get("failure_signature")
+                            .or_else(|| metadata.get("signature"))
+                            .or_else(|| metadata.get("failure_reason"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                    }
+                }
+            }
+        }
+
+        Ok((
+            Some(tid),
+            crate::fleet::TrajectorySignals {
+                consecutive_validation_failures,
+                policy_denials,
+                last_failure_signature,
+            },
+        ))
+    }
+    .await;
+    crate::telemetry::record_db_query(
+        "recent_trajectory_signals",
+        started.elapsed(),
+        result.is_ok(),
+    );
+    result
+}

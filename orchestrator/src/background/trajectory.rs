@@ -23,8 +23,8 @@ pub async fn run_trajectory_idle_sweep(state: Arc<AppState>) {
         for trajectory_id in ids {
             if let Err(e) = db::emit_trajectory_result_once(
                 &state.pool,
-                &state.embedder,
-                &state.qdrant_url,
+                state.embedder.as_deref(),
+                state.qdrant_url.as_deref(),
                 trajectory_id,
                 Some(crate::trajectory::BoundaryReason::IdleTimeout),
             )

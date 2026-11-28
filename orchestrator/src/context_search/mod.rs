@@ -9,7 +9,12 @@ pub(crate) struct HybridSearchResult {
 }
 
 async fn semantic_search(state: &AppState, query: &str, limit: usize) -> Vec<SearchHit> {
-    crate::qdrant::search(&state.embedder, &state.qdrant_url, query, limit)
+    let (Some(embedder), Some(qdrant_url)) =
+        (state.embedder.as_deref(), state.qdrant_url.as_deref())
+    else {
+        return vec![];
+    };
+    crate::qdrant::search(embedder, qdrant_url, query, limit)
         .await
         .unwrap_or_default()
         .into_iter()

@@ -91,8 +91,13 @@ pub async fn validations(
     let mut event_ids = Vec::new();
     let mut qdrant_indexed = true;
     for event in events {
-        match db::append_execution_event(&state.pool, &state.embedder, &state.qdrant_url, event)
-            .await
+        match db::append_execution_event(
+            &state.pool,
+            state.embedder.as_deref(),
+            state.qdrant_url.as_deref(),
+            event,
+        )
+        .await
         {
             Ok((event_id, indexed)) => {
                 event_ids.push(event_id);

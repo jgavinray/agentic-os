@@ -121,8 +121,14 @@ pub(crate) async fn build_cached_context(
             policy: policy_override.cloned(),
             runtime: crate::context_compiler::RuntimeContext {
                 default_model: state.default_model.clone(),
-                litellm_url: state.litellm_url.clone(),
-                qdrant_url: state.qdrant_url.clone(),
+                litellm_url: state
+                    .litellm_url
+                    .clone()
+                    .unwrap_or_else(|| "direct-fleet".to_string()),
+                qdrant_url: state
+                    .qdrant_url
+                    .clone()
+                    .unwrap_or_else(|| "disabled".to_string()),
                 summarizer_url: state.summarizer_url.clone(),
                 summarizer_model: state.summarizer_model.clone(),
                 total_recall_url: state.total_recall_url.clone(),

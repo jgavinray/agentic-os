@@ -3,11 +3,26 @@ use std::time::Duration;
 
 use crate::{embedder, sentiment};
 
-pub fn load_embedder(embed_model_path: &str) -> Arc<embedder::Embedder> {
-    Arc::new(
-        embedder::Embedder::load(embed_model_path)
-            .expect("failed to load embedding model — run setup-models.sh first"),
-    )
+pub fn load_embedder(embed_model_path: Option<&str>) -> Option<Arc<embedder::Embedder>> {
+    let path = match embed_model_path {
+        Some(path) if !path.trim().is_empty() => path,
+        _ => {
+            tracing::info!(
+                "EMBED_MODEL_PATH unset; semantic vector indexing and Qdrant recall disabled"
+            );
+            return None;
+        }
+    };
+    match embedder::Embedder::load(path) {
+        Ok(e) => Some(Arc::new(e)),
+        Err(e) => {
+            tracing::warn!(
+                embed_model_path = path,
+                "embedding model unavailable; continuing with Postgres FTS only: {e}"
+            );
+            None
+        }
+    }
 }
 
 pub fn load_sentiment_classifier_from_env() -> Option<Arc<sentiment::SentimentClassifier>> {

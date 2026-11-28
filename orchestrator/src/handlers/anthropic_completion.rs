@@ -11,6 +11,7 @@ use crate::handlers_anthropic_persistence::{
 use crate::handlers_capture::record_json_success_capture;
 use crate::handlers_usage::record_success_usage;
 use crate::litellm::{LiteLlmCallFinalizer, RouteSelection};
+use crate::proxy_support::UpstreamEndpoint;
 use crate::sse::extract_assistant_from_anthropic_response;
 use crate::state::{AppState, TokenUsage};
 use crate::trajectory::TrajectoryContext;
@@ -18,6 +19,7 @@ use crate::trajectory::TrajectoryContext;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_anthropic_non_streaming(
     state: &Arc<AppState>,
+    endpoint: &UpstreamEndpoint,
     mut req: Value,
     repo: String,
     task: String,
@@ -39,6 +41,7 @@ pub(crate) async fn handle_anthropic_non_streaming(
 ) -> Response {
     let dispatch = match dispatch_anthropic_messages_with_retry(
         state,
+        endpoint,
         &mut req,
         finalizer,
         request_event_id,

@@ -10,10 +10,11 @@ pub use metrics_snapshot::{
     fetch_cache_snapshot, parse_cache_snapshot, VllmCacheDelta, VllmCacheSnapshot,
 };
 
-pub(crate) async fn cache_snapshot(
+pub(crate) async fn cache_snapshot_for_url(
     state: &AppState,
+    metrics_url_override: Option<&str>,
 ) -> Option<(String, crate::vllm::VllmCacheSnapshot)> {
-    let metrics_url = state.vllm_metrics_url.as_deref()?;
+    let metrics_url = metrics_url_override.or(state.vllm_metrics_url.as_deref())?;
     match fetch_cache_snapshot(&state.http, metrics_url).await {
         Ok(snapshot) => Some((metrics_url.to_string(), snapshot)),
         Err(e) => {

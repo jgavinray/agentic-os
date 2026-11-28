@@ -1,23 +1,22 @@
 use serde_json::Value;
 
 use crate::litellm::{LiteLlmCallFinalizer, ProviderCacheCounters, TerminalStatus};
+use crate::proxy_support::UpstreamEndpoint;
 use crate::state::AppState;
 use crate::telemetry;
 
 pub(crate) async fn send_json_messages_request(
     state: &AppState,
+    endpoint: &UpstreamEndpoint,
     url: &str,
     req: &Value,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let started = std::time::Instant::now();
-    match state
-        .http
-        .post(url)
-        .bearer_auth(&state.litellm_key)
-        .json(req)
-        .send()
-        .await
-    {
+    let mut req_builder = state.http.post(url).json(req);
+    if !endpoint.api_key.is_empty() {
+        req_builder = req_builder.bearer_auth(&endpoint.api_key);
+    }
+    match req_builder.send().await {
         Ok(r) => {
             let status = r.status();
             telemetry::record_upstream_litellm(
@@ -26,14 +25,24 @@ pub(crate) async fn send_json_messages_request(
                 &status.as_u16().to_string(),
             );
             if !status.is_success() {
+                if status.is_server_error() {
+                    if let Some(id) = endpoint.backend_id.as_deref() {
+                        state.fleet.record_failure(id);
+                    }
+                }
                 telemetry::record_upstream_litellm_error(
                     "messages",
                     telemetry::upstream_error_kind(status),
                 );
+            } else if let Some(id) = endpoint.backend_id.as_deref() {
+                state.fleet.record_success(id);
             }
             Ok(r)
         }
         Err(e) => {
+            if let Some(id) = endpoint.backend_id.as_deref() {
+                state.fleet.record_failure(id);
+            }
             telemetry::record_upstream_litellm("messages", started.elapsed(), "error");
             telemetry::record_upstream_litellm_error("messages", telemetry::reqwest_error_kind(&e));
             Err(e)

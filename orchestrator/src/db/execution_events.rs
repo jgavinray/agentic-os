@@ -7,21 +7,26 @@ use crate::db_types::AgentEvent;
 /// vector indexing path used by ordinary memory events.
 pub async fn append_execution_event(
     pool: &Pool,
-    embedder: &crate::embedder::Embedder,
-    qdrant_url: &str,
+    embedder: Option<&crate::embedder::Embedder>,
+    qdrant_url: Option<&str>,
     event: AgentEvent,
 ) -> Result<(String, bool), anyhow::Error> {
     let id = insert_execution_artifact_event(pool, &event).await?;
-    let qdrant_indexed = match crate::qdrant::store_event(embedder, qdrant_url, &event).await {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(
-                event_id = %id,
-                event_type = %event.event_type,
-                "execution event stored in postgres but qdrant indexing failed: {e}"
-            );
-            false
+    let qdrant_indexed = match (embedder, qdrant_url) {
+        (Some(embedder), Some(qdrant_url)) => {
+            match crate::qdrant::store_event(embedder, qdrant_url, &event).await {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        event_id = %id,
+                        event_type = %event.event_type,
+                        "execution event stored in postgres but qdrant indexing failed: {e}"
+                    );
+                    false
+                }
+            }
         }
+        _ => false,
     };
     Ok((id, qdrant_indexed))
 }

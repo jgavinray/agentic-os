@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::anthropic;
 use crate::handlers_anthropic_json_upstream::{finalize_network_error, send_json_messages_request};
 use crate::litellm::{LiteLlmCallFinalizer, ProviderCacheCounters, RouteSelection, TerminalStatus};
+use crate::proxy_support::UpstreamEndpoint;
 use crate::state::AppState;
 use crate::telemetry;
 use crate::token_limits::{context_window_retry_max_tokens, set_max_tokens};
@@ -21,6 +22,7 @@ pub(crate) struct AnthropicMessagesDispatch {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_anthropic_messages_with_retry(
     state: &Arc<AppState>,
+    endpoint: &UpstreamEndpoint,
     req: &mut Value,
     mut finalizer: LiteLlmCallFinalizer,
     request_event_id: Option<Uuid>,
@@ -34,16 +36,16 @@ pub(crate) async fn dispatch_anthropic_messages_with_retry(
     context_pack_hash: Option<String>,
     baseline_arm: Option<String>,
 ) -> Result<AnthropicMessagesDispatch, Response> {
-    let url = format!("{}/messages", state.litellm_url);
+    let url = format!("{}/messages", endpoint.base_url);
     let started = std::time::Instant::now();
-    let upstream_resp = match send_json_messages_request(state, &url, req).await {
+    let upstream_resp = match send_json_messages_request(state, endpoint, &url, req).await {
         Ok(r) => r,
         Err(e) => {
             finalize_network_error(&mut finalizer, &e).await;
             return Err(anthropic::error(
                 StatusCode::BAD_GATEWAY,
                 "api_error",
-                "upstream LiteLLM request failed",
+                "upstream messages request failed",
             ));
         }
     };
@@ -104,7 +106,7 @@ pub(crate) async fn dispatch_anthropic_messages_with_retry(
             finalizer =
                 crate::litellm::LiteLlmCallFinalizer::begin(state.pool.clone(), retry_attempt)
                     .await;
-            let retry_resp = match send_json_messages_request(state, &url, req).await {
+            let retry_resp = match send_json_messages_request(state, endpoint, &url, req).await {
                 Ok(r) => r,
                 Err(e) => {
                     finalize_network_error(&mut finalizer, &e).await;

@@ -8,6 +8,7 @@ use crate::handlers_anthropic_stream_upstream::{
     finalize_stream_network_error, send_streaming_messages_request,
 };
 use crate::litellm::{LiteLlmCallFinalizer, ProviderCacheCounters, RouteSelection, TerminalStatus};
+use crate::proxy_support::UpstreamEndpoint;
 use crate::state::AppState;
 use crate::telemetry;
 use crate::token_limits::{context_window_retry_max_tokens, set_max_tokens};
@@ -32,6 +33,7 @@ struct AnthropicRetryAttemptContext<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_anthropic_streaming_with_retry(
     state: &AppState,
+    endpoint: &UpstreamEndpoint,
     mut req: Value,
     mut finalizer: LiteLlmCallFinalizer,
     request_event_id: Option<Uuid>,
@@ -42,7 +44,7 @@ pub(crate) async fn dispatch_anthropic_streaming_with_retry(
     task: &str,
     model: &str,
 ) -> Result<AnthropicStreamingUpstream, Response> {
-    let url = format!("{}/messages", state.litellm_url);
+    let url = format!("{}/messages", endpoint.base_url);
     let retry_context = AnthropicRetryAttemptContext {
         request_event_id,
         trajectory,
@@ -53,17 +55,18 @@ pub(crate) async fn dispatch_anthropic_streaming_with_retry(
         model,
     };
     let started = finalizer.attempt_mut().started_at;
-    let mut upstream = match send_streaming_messages_request(state, &url, &req, started).await {
-        Ok(r) => r,
-        Err(e) => {
-            finalize_stream_network_error(&mut finalizer, &e).await;
-            return Err(anthropic::error(
-                StatusCode::BAD_GATEWAY,
-                "api_error",
-                format!("upstream unreachable: {e}"),
-            ));
-        }
-    };
+    let mut upstream =
+        match send_streaming_messages_request(state, endpoint, &url, &req, started).await {
+            Ok(r) => r,
+            Err(e) => {
+                finalize_stream_network_error(&mut finalizer, &e).await;
+                return Err(anthropic::error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    format!("upstream unreachable: {e}"),
+                ));
+            }
+        };
 
     let upstream_status = upstream.status();
     if upstream_status.is_success() {
@@ -100,7 +103,9 @@ pub(crate) async fn dispatch_anthropic_streaming_with_retry(
         set_max_tokens(&mut req, retry_max_tokens);
         finalizer = begin_retry_attempt(state, &mut req, &finalizer, retry_context).await;
         let retry_started = std::time::Instant::now();
-        upstream = match send_streaming_messages_request(state, &url, &req, retry_started).await {
+        upstream = match send_streaming_messages_request(state, endpoint, &url, &req, retry_started)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 finalize_stream_network_error(&mut finalizer, &e).await;

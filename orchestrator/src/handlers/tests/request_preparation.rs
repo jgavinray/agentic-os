@@ -1,3 +1,4 @@
+use crate::fleet::PrefixMode;
 use crate::handlers_request_preparation::{
     prepare_anthropic_litellm_request, prepare_openai_litellm_request,
 };
@@ -20,6 +21,7 @@ fn model_substituted_with_default_in_chat_completions() {
             policy: LocalReasoningPolicy::Medium,
             source: "test",
         },
+        PrefixMode::Legacy,
     );
 
     assert_eq!(req["model"].as_str().unwrap(), default_model);
@@ -27,6 +29,28 @@ fn model_substituted_with_default_in_chat_completions() {
         .as_str()
         .unwrap()
         .contains("Local harness reasoning policy: medium"));
+}
+
+#[test]
+fn strict_prefix_mode_does_not_inject_system_contract_or_force_low_temp() {
+    let payload = json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let req = prepare_openai_litellm_request(
+        &payload,
+        "zai-org/GLM-5.3-Flash",
+        LocalReasoningSelection {
+            policy: LocalReasoningPolicy::Medium,
+            source: "test",
+        },
+        PrefixMode::Strict,
+    );
+
+    assert_eq!(req["model"].as_str().unwrap(), "zai-org/GLM-5.3-Flash");
+    assert_eq!(req["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(req["messages"][0]["role"], "user");
+    assert!(req.get("temperature").is_none());
 }
 
 #[test]
@@ -50,6 +74,7 @@ fn model_substituted_with_default_for_any_client_model_name() {
                 policy: LocalReasoningPolicy::Medium,
                 source: "test",
             },
+            PrefixMode::Legacy,
         );
         assert_eq!(
             req["model"].as_str().unwrap(),
@@ -78,6 +103,8 @@ fn anthropic_sanitize_removes_local_backend_incompatible_params() {
             policy: LocalReasoningPolicy::Medium,
             source: "test",
         },
+        PrefixMode::Legacy,
+        true,
     );
 
     assert!(req.get("thinking").is_none());
@@ -95,6 +122,33 @@ fn anthropic_sanitize_removes_local_backend_incompatible_params() {
             .as_str()
             .unwrap_or_default()
             .contains("Local harness reasoning policy: medium")));
+}
+
+#[test]
+fn anthropic_direct_strict_mode_preserves_thinking_and_system_prefix() {
+    let payload = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 2048,
+        "system": [{"type": "text", "text": "Stable system prompt."}],
+        "thinking": {"type": "enabled", "budget_tokens": 4096},
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let sys_before = payload["system"].clone();
+
+    let req = prepare_anthropic_litellm_request(
+        payload,
+        "zai-org/GLM-5.3-Flash",
+        LocalReasoningSelection {
+            policy: LocalReasoningPolicy::High,
+            source: "test",
+        },
+        PrefixMode::Strict,
+        false,
+    );
+
+    assert_eq!(req["system"], sys_before);
+    assert_eq!(req["thinking"]["budget_tokens"], json!(4096));
+    assert_eq!(req["model"], json!("zai-org/GLM-5.3-Flash"));
 }
 
 #[test]

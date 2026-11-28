@@ -64,23 +64,53 @@ pub(crate) fn extract_user_content_openai(payload: &Value) -> String {
         .collect()
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct UpstreamEndpoint {
+    pub(crate) backend_id: Option<String>,
+    pub(crate) base_url: String,
+    pub(crate) api_key: String,
+    pub(crate) vllm_metrics_url: Option<String>,
+}
+
+impl UpstreamEndpoint {
+    pub(crate) fn from_backend(backend: &crate::fleet::BackendConfig) -> Self {
+        Self {
+            backend_id: Some(backend.id.clone()),
+            base_url: backend.trimmed_base_url(),
+            api_key: backend.api_key.clone(),
+            vllm_metrics_url: backend.vllm_metrics_url.clone(),
+        }
+    }
+
+    pub(crate) fn from_litellm(state: &AppState) -> Option<Self> {
+        let base_url = state.litellm_url.as_deref()?.to_string();
+        Some(Self {
+            backend_id: None,
+            base_url,
+            api_key: state.litellm_key.clone(),
+            vllm_metrics_url: state.vllm_metrics_url.clone(),
+        })
+    }
+}
+
 pub(crate) async fn dispatch_non_streaming_raw(
     state: &AppState,
+    endpoint: &UpstreamEndpoint,
     openai_req: &Value,
     finalizer: &crate::litellm::LiteLlmCallFinalizer,
 ) -> Result<(Value, u64), Response> {
-    let url = format!("{}/chat/completions", state.litellm_url);
+    let url = format!("{}/chat/completions", endpoint.base_url);
     let started = std::time::Instant::now();
-    let response = match state
-        .http
-        .post(&url)
-        .bearer_auth(&state.litellm_key)
-        .json(openai_req)
-        .send()
-        .await
-    {
+    let mut req_builder = state.http.post(&url).json(openai_req);
+    if !endpoint.api_key.is_empty() {
+        req_builder = req_builder.bearer_auth(&endpoint.api_key);
+    }
+    let response = match req_builder.send().await {
         Ok(r) => Ok(r),
         Err(e) => {
+            if let Some(id) = endpoint.backend_id.as_deref() {
+                state.fleet.record_failure(id);
+            }
             telemetry::record_upstream_litellm("chat_completions", started.elapsed(), "error");
             telemetry::record_upstream_litellm_error(
                 "chat_completions",
@@ -97,7 +127,7 @@ pub(crate) async fn dispatch_non_streaming_raw(
             Err((
                 StatusCode::BAD_GATEWAY,
                 axum::Json(
-                    serde_json::json!({"error": "litellm_unreachable", "detail": e.to_string()}),
+                    serde_json::json!({"error": "upstream_unreachable", "detail": e.to_string()}),
                 ),
             )
                 .into_response())
@@ -111,6 +141,11 @@ pub(crate) async fn dispatch_non_streaming_raw(
         &status.as_u16().to_string(),
     );
     if !status.is_success() {
+        if status.is_server_error() {
+            if let Some(id) = endpoint.backend_id.as_deref() {
+                state.fleet.record_failure(id);
+            }
+        }
         telemetry::record_upstream_litellm_error(
             "chat_completions",
             telemetry::upstream_error_kind(status),
@@ -131,7 +166,7 @@ pub(crate) async fn dispatch_non_streaming_raw(
                 .await;
             return Err((
                 StatusCode::BAD_GATEWAY,
-                axum::Json(serde_json::json!({"error": "litellm_parse_error"})),
+                axum::Json(serde_json::json!({"error": "upstream_parse_error"})),
             )
                 .into_response());
         }
@@ -146,6 +181,9 @@ pub(crate) async fn dispatch_non_streaming_raw(
             )
             .await;
         return Err((status, axum::Json(value)).into_response());
+    }
+    if let Some(id) = endpoint.backend_id.as_deref() {
+        state.fleet.record_success(id);
     }
     finalizer
         .finalize(
