@@ -72,6 +72,28 @@ pub async fn authorize_tool(
     }
     let policy_metadata = orchestration_policy::compact_policy_metadata(&classification, &policy);
     telemetry::record_tool_authorization(&state.metrics, &response);
+    state.live_status.publish(crate::live_status::LiveEvent {
+        timestamp: chrono::Utc::now(),
+        kind: "tool_authorized".to_string(),
+        request_id: req.trajectory_id,
+        repo: req.repo.clone().unwrap_or_else(|| namespace.clone()),
+        task: req
+            .task
+            .clone()
+            .unwrap_or_else(|| state.default_task.clone()),
+        endpoint: "tools/authorize".to_string(),
+        backend_id: None,
+        model: None,
+        role: None,
+        effort: None,
+        escalated: false,
+        estimated_prompt_tokens: None,
+        elapsed_ms: None,
+        detail: Some(format!(
+            "decision={} reason={} tool={}",
+            response.decision, response.reason, response.attempted_tool
+        )),
+    });
     persist_tool_authorization_event(
         &state,
         &namespace,

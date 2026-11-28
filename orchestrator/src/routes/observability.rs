@@ -67,6 +67,94 @@ pub async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         .into_response()
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct LiveStatusQuery {
+    pub repo: Option<String>,
+}
+
+#[tracing::instrument(name = "handler.status_live", skip(state, headers))]
+pub async fn status_live(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<LiveStatusQuery>,
+) -> Response {
+    if !check_auth(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    axum::Json(state.live_status.snapshot(query.repo.as_deref())).into_response()
+}
+
+#[tracing::instrument(name = "handler.events_stream", skip(state, headers))]
+pub async fn events_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<LiveStatusQuery>,
+) -> Response {
+    if !check_auth(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+
+    let repo_filter = query.repo;
+    let initial = state.live_status.snapshot(repo_filter.as_deref());
+    let mut rx = state.live_status.subscribe();
+
+    let stream = async_stream::stream! {
+        if let Ok(json) = serde_json::to_string(&initial) {
+            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(format!(
+                "event: snapshot\ndata: {json}\n\n"
+            )));
+        }
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(event) => {
+                            if repo_filter.as_deref().is_some_and(|r| event.repo != r) {
+                                continue;
+                            }
+                            if let Ok(json) = serde_json::to_string(&event) {
+                                yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(format!(
+                                    "event: {}\ndata: {json}\n\n",
+                                    event.kind
+                                )));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(format!(
+                                ": agentic-os lagged skipped={skipped}\n\n"
+                            )));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(": keepalive\n\n"));
+                }
+            }
+        }
+    };
+
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/event-stream"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::CONNECTION, "keep-alive"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 #[tracing::instrument(name = "handler.metrics_json", skip(state, headers))]
 pub async fn metrics_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !check_auth(&state, &headers) {

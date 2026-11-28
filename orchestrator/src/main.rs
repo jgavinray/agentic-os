@@ -98,6 +98,9 @@ async fn main() -> Result<(), anyhow::Error> {
         route_model_strong: config.route_model_strong,
         prefix_mode: config.prefix_mode,
         fleet: orchestrator::fleet::FleetRouter::new(config.fleet_config, config.prefix_mode),
+        stream_heartbeat_interval_ms: config.stream_heartbeat_interval_ms,
+        stream_status_in_reasoning: config.stream_status_in_reasoning,
+        live_status: orchestrator::live_status::LiveStatusHub::new(),
         prometheus,
         metrics,
     });

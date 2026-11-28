@@ -210,6 +210,9 @@ pub async fn chat_completions(
         reasoning_selection,
         effective_prefix_mode,
     );
+    // Strip any previously emitted `[agentic-os]` reasoning status lines from
+    // echoed assistant messages so they never pollute LLM context or KV cache.
+    crate::live_status::strip_agentic_status_from_messages(&mut req);
     if let Some(target) = fleet_target.as_ref() {
         crate::fleet::apply_model_adapter(
             &mut req,
@@ -218,6 +221,18 @@ pub async fn chat_completions(
             false,
             target.prefix_mode,
         );
+        // When escalated, give the receiving model a compact 1-line handoff note
+        // in the latest user turn (strict-prefix-safe; system and tools stay untouched).
+        if target.escalation.escalated && target.escalation.break_sticky_affinity {
+            let note = crate::live_status::format_escalation_note(
+                &target.backend.id,
+                target.role.as_str(),
+                target.effort.as_str(),
+                &target.escalation.reason,
+                trajectory_signals.last_failure_signature.as_deref(),
+            );
+            crate::system_context::append_user_tail_context_openai(&mut req, &note);
+        }
     }
     let sampling_audit = crate::sampling::capture_and_maybe_override(
         &payload,
@@ -408,6 +423,53 @@ pub async fn chat_completions(
     )
     .await;
 
+    let emit_reasoning_status = crate::live_status::should_emit_reasoning_status(
+        &headers,
+        state.stream_status_in_reasoning,
+    );
+    let feedback_meta = if let Some(target) = fleet_target.as_ref() {
+        crate::live_status::StreamFeedbackMeta {
+            backend_id: target.backend.id.clone(),
+            model: target.backend.model.clone(),
+            role: target.role.as_str().to_string(),
+            effort: target.effort.as_str().to_string(),
+            prefix_mode: target.prefix_mode.as_str().to_string(),
+            escalated: target.escalation.escalated,
+            escalation_reason: target
+                .escalation
+                .escalated
+                .then(|| target.escalation.reason.clone()),
+            estimated_prompt_tokens: Some(target.estimated_prompt_tokens),
+            emit_reasoning_status,
+        }
+    } else {
+        crate::live_status::StreamFeedbackMeta {
+            backend_id: "litellm".to_string(),
+            model: route.routed_model.clone(),
+            role: route.selected_route.clone(),
+            effort: crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy)
+                .as_str()
+                .to_string(),
+            prefix_mode: effective_prefix_mode.as_str().to_string(),
+            escalated: false,
+            escalation_reason: None,
+            estimated_prompt_tokens: Some(crate::fleet::estimate_prompt_tokens(&req)),
+            emit_reasoning_status,
+        }
+    };
+    let live_guard = state.live_status.begin_request(
+        &repo,
+        &task,
+        "chat_completions",
+        Some(feedback_meta.backend_id.clone()),
+        Some(feedback_meta.model.clone()),
+        Some(feedback_meta.role.clone()),
+        Some(feedback_meta.effort.clone()),
+        feedback_meta.escalated,
+        feedback_meta.estimated_prompt_tokens,
+        Some(route.selection_reason.clone()),
+    );
+
     if is_stream {
         return handle_streaming(
             &state,
@@ -427,11 +489,13 @@ pub async fn chat_completions(
             prepared_attempt.finalizer,
             prepared_attempt.vllm_cache_before,
             capture,
+            feedback_meta,
+            live_guard,
         )
         .await;
     }
 
-    handle_openai_non_streaming(
+    let mut response = handle_openai_non_streaming(
         &state,
         &upstream_endpoint,
         req,
@@ -450,5 +514,12 @@ pub async fn chat_completions(
         prepared_attempt.vllm_cache_before,
         capture,
     )
-    .await
+    .await;
+    feedback_meta.apply_headers(response.headers_mut());
+    if response.status().is_success() {
+        live_guard.complete(Some("ok".to_string()));
+    } else {
+        live_guard.fail(Some(format!("http_{}", response.status().as_u16())));
+    }
+    response
 }

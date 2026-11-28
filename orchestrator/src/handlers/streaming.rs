@@ -7,6 +7,10 @@ use crate::handlers_openai_upstream::dispatch_openai_streaming;
 use crate::handlers_stream_persistence::{
     persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
 };
+use crate::live_status::{
+    format_openai_reasoning_status_chunk, format_sse_comment_heartbeat, ActiveRequestGuard,
+    StreamFeedbackMeta,
+};
 use crate::proxy_support::UpstreamEndpoint;
 use crate::sse::extract_token_usage_from_sse;
 use crate::state::AppState;
@@ -33,10 +37,15 @@ pub(crate) async fn handle_streaming(
     finalizer: crate::litellm::LiteLlmCallFinalizer,
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: crate::client_capture::RawHttpCapture,
+    feedback_meta: StreamFeedbackMeta,
+    live_guard: ActiveRequestGuard,
 ) -> Response {
     let dispatch = match dispatch_openai_streaming(state, endpoint, req, finalizer).await {
         Ok(dispatch) => dispatch,
-        Err(response) => return response,
+        Err(response) => {
+            live_guard.fail(Some("upstream_dispatch_error".to_string()));
+            return response;
+        }
     };
     let upstream = dispatch.response;
     let finalizer = dispatch.finalizer;
@@ -48,6 +57,8 @@ pub(crate) async fn handle_streaming(
     let acc_clone = accumulated.clone();
     let mut stream_finalizer = finalizer;
     let observation_attempt = stream_finalizer.attempt().clone();
+    let heartbeat_interval_ms = state.stream_heartbeat_interval_ms;
+    let stream_meta = feedback_meta.clone();
 
     let tapped = async_stream::stream! {
         tokio::pin!(bytes_stream);
@@ -55,30 +66,66 @@ pub(crate) async fn handle_streaming(
         let mut tx_opt = Some(done_tx);
         let mut first_seen = false;
         let mut first_token_at = None;
-        while let Some(chunk) = bytes_stream.next().await {
-            match chunk {
-                Ok(b) => {
-                    if !first_seen && crate::litellm::sse_chunk_has_non_empty_data(&b) {
-                        first_seen = true;
-                        first_token_at = Some(std::time::Instant::now());
-                        stream_finalizer.attempt_mut().first_token_at = first_token_at;
-                        stream_metrics.first_token();
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so the first heartbeat fires after one interval.
+        heartbeat.tick().await;
+
+        // Emit immediate routing status into `delta.reasoning_content` for `omp`, `pi`,
+        // and `crush` so the TUI thinking drawer lights up right away while vLLM prefills.
+        yield Ok::<Bytes, std::io::Error>(format_sse_comment_heartbeat(
+            "prefill",
+            &stream_meta.backend_id,
+            started.elapsed().as_millis() as u64,
+        ));
+        if stream_meta.emit_reasoning_status {
+            yield Ok::<Bytes, std::io::Error>(format_openai_reasoning_status_chunk(
+                &stream_meta.model,
+                &stream_meta.status_line(),
+            ));
+        }
+
+        loop {
+            tokio::select! {
+                next_chunk = bytes_stream.next() => {
+                    match next_chunk {
+                        Some(Ok(b)) => {
+                            if !first_seen && crate::litellm::sse_chunk_has_non_empty_data(&b) {
+                                first_seen = true;
+                                first_token_at = Some(std::time::Instant::now());
+                                stream_finalizer.attempt_mut().first_token_at = first_token_at;
+                                stream_metrics.first_token();
+                                live_guard.mark_first_token();
+                            }
+                            if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
+                            yield Ok::<Bytes, std::io::Error>(b);
+                        }
+                        Some(Err(e)) => {
+                            stream_metrics.fail("upstream_error");
+                            stream_finalizer
+                                .finalize(
+                                    crate::litellm::TerminalStatus::StreamError,
+                                    Some("upstream_error"),
+                                    Some(&e.to_string()),
+                                    crate::litellm::ProviderCacheCounters::default(),
+                                )
+                                .await;
+                            live_guard.fail(Some(e.to_string()));
+                            yield Err(std::io::Error::other(e));
+                            return;
+                        }
+                        None => break,
                     }
-                    if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
-                    yield Ok::<Bytes, std::io::Error>(b);
                 }
-                Err(e) => {
-                    stream_metrics.fail("upstream_error");
-                    stream_finalizer
-                        .finalize(
-                            crate::litellm::TerminalStatus::StreamError,
-                            Some("upstream_error"),
-                            Some(&e.to_string()),
-                            crate::litellm::ProviderCacheCounters::default(),
-                        )
-                        .await;
-                    yield Err(std::io::Error::other(e));
-                    return;
+                _ = heartbeat.tick() => {
+                    let phase = if first_seen { "streaming" } else { "prefill" };
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    live_guard.mark_prefill_heartbeat(phase, elapsed_ms);
+                    yield Ok::<Bytes, std::io::Error>(format_sse_comment_heartbeat(
+                        phase,
+                        &stream_meta.backend_id,
+                        elapsed_ms,
+                    ));
                 }
             }
         }
@@ -92,6 +139,7 @@ pub(crate) async fn handle_streaming(
         done_finalizer
             .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
             .await;
+        live_guard.complete(Some("ok".to_string()));
         if let Some(tx) = tx_opt.take() {
             let _ = tx.send(data);
         }
@@ -137,7 +185,7 @@ pub(crate) async fn handle_streaming(
         }
     });
 
-    (
+    let mut response = (
         [
             (axum::http::header::CONTENT_TYPE, "text/event-stream"),
             (axum::http::header::CACHE_CONTROL, "no-cache"),
@@ -145,5 +193,7 @@ pub(crate) async fn handle_streaming(
         ],
         axum::body::Body::from_stream(tapped),
     )
-        .into_response()
+        .into_response();
+    feedback_meta.apply_headers(response.headers_mut());
+    response
 }

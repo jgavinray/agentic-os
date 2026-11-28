@@ -113,6 +113,13 @@ pub struct AppState {
     pub prefix_mode: crate::fleet::PrefixMode,
     /// Direct multi-backend fleet router (direct vLLM/OpenAI backends, sticky affinity, circuit breakers, KV guards).
     pub fleet: crate::fleet::FleetRouter,
+    /// Heartbeat interval in milliseconds while streaming requests wait for upstream tokens.
+    pub stream_heartbeat_interval_ms: u64,
+    /// Emit an initial `[agentic-os]` status chunk in `delta.reasoning_content` for OpenAI streams
+    /// (visible immediately in `omp`, `pi`, and `crush` thinking drawers; stripped on re-entry).
+    pub stream_status_in_reasoning: bool,
+    /// In-memory live request status registry and SSE broadcast hub (`/status/live`, `/events/stream`).
+    pub live_status: crate::live_status::LiveStatusHub,
     /// Prometheus scrape handle.
     pub prometheus: metrics_exporter_prometheus::PrometheusHandle,
     /// JSON compatibility snapshot for legacy metrics callers.

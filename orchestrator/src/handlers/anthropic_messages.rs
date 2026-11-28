@@ -218,6 +218,16 @@ pub async fn messages(
             true,
             target.prefix_mode,
         );
+        if target.escalation.escalated && target.escalation.break_sticky_affinity {
+            let note = crate::live_status::format_escalation_note(
+                &target.backend.id,
+                target.role.as_str(),
+                target.effort.as_str(),
+                &target.escalation.reason,
+                trajectory_signals.last_failure_signature.as_deref(),
+            );
+            crate::system_context::append_user_tail_context_anthropic(&mut req, &note);
+        }
     }
     let classification_routing_metadata =
         if fleet_target.is_none() && state.classification_routing_enabled {
@@ -396,6 +406,49 @@ pub async fn messages(
     )
     .await;
 
+    let feedback_meta = if let Some(target) = fleet_target.as_ref() {
+        crate::live_status::StreamFeedbackMeta {
+            backend_id: target.backend.id.clone(),
+            model: target.backend.model.clone(),
+            role: target.role.as_str().to_string(),
+            effort: target.effort.as_str().to_string(),
+            prefix_mode: target.prefix_mode.as_str().to_string(),
+            escalated: target.escalation.escalated,
+            escalation_reason: target
+                .escalation
+                .escalated
+                .then(|| target.escalation.reason.clone()),
+            estimated_prompt_tokens: Some(target.estimated_prompt_tokens),
+            emit_reasoning_status: false,
+        }
+    } else {
+        crate::live_status::StreamFeedbackMeta {
+            backend_id: "litellm".to_string(),
+            model: route.routed_model.clone(),
+            role: route.selected_route.clone(),
+            effort: crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy)
+                .as_str()
+                .to_string(),
+            prefix_mode: effective_prefix_mode.as_str().to_string(),
+            escalated: false,
+            escalation_reason: None,
+            estimated_prompt_tokens: Some(crate::fleet::estimate_prompt_tokens(&req)),
+            emit_reasoning_status: false,
+        }
+    };
+    let live_guard = state.live_status.begin_request(
+        &repo,
+        &task,
+        "messages",
+        Some(feedback_meta.backend_id.clone()),
+        Some(feedback_meta.model.clone()),
+        Some(feedback_meta.role.clone()),
+        Some(feedback_meta.effort.clone()),
+        feedback_meta.escalated,
+        feedback_meta.estimated_prompt_tokens,
+        Some(route.selection_reason.clone()),
+    );
+
     if is_stream {
         return handle_streaming_anthropic(
             &state,
@@ -415,11 +468,13 @@ pub async fn messages(
             prepared_attempt.finalizer,
             prepared_attempt.vllm_cache_before,
             capture,
+            feedback_meta,
+            live_guard,
         )
         .await;
     }
 
-    handle_anthropic_non_streaming(
+    let mut response = handle_anthropic_non_streaming(
         &state,
         &upstream_endpoint,
         req,
@@ -441,5 +496,12 @@ pub async fn messages(
         context_pack_hash.clone(),
         Some(baseline_arm.as_str().to_string()),
     )
-    .await
+    .await;
+    feedback_meta.apply_headers(response.headers_mut());
+    if response.status().is_success() {
+        live_guard.complete(Some("ok".to_string()));
+    } else {
+        live_guard.fail(Some(format!("http_{}", response.status().as_u16())));
+    }
+    response
 }
