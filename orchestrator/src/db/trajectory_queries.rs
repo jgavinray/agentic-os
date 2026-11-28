@@ -148,9 +148,8 @@ pub async fn idle_trajectory_ids(
     result
 }
 
-/// Inspect recent validation and tool-authorization events for a trajectory (or
-/// fallback to the latest trajectory in the session) to drive deterministic
-/// backend escalation without an LLM call.
+/// Inspect recent validation and tool-authorization events for a session (or
+/// trajectory) to drive deterministic backend escalation without an LLM call.
 pub async fn recent_trajectory_signals(
     pool: &Pool,
     session_id: Option<&str>,
@@ -165,15 +164,33 @@ pub async fn recent_trajectory_signals(
             None => None,
         },
     };
-    let Some(tid) = resolved_tid else {
+    if session_id.is_none() && resolved_tid.is_none() {
         return Ok((None, crate::fleet::TrajectorySignals::default()));
-    };
+    }
 
     let started = std::time::Instant::now();
     let result = async {
         let conn = pool.get().await?;
-        let rows = conn
-            .query(
+        let rows = if let Some(sid) = session_id {
+            conn.query(
+                "SELECT event_type, metadata
+                 FROM agent_events
+                 WHERE session_id = $1
+                   AND event_type IN (
+                       'validation_result',
+                       'test_result',
+                       'compile_result',
+                       'lint_result',
+                       'tool_authorization_decision'
+                   )
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 32",
+                &[&sid],
+            )
+            .await?
+        } else {
+            let tid = resolved_tid.expect("checked above");
+            conn.query(
                 "SELECT event_type, metadata
                  FROM agent_events
                  WHERE trajectory_id = $1
@@ -188,60 +205,15 @@ pub async fn recent_trajectory_signals(
                  LIMIT 32",
                 &[&tid],
             )
-            .await?;
+            .await?
+        };
 
-        let mut consecutive_validation_failures: u32 = 0;
-        let mut validation_streak_open = true;
-        let mut policy_denials: u32 = 0;
-        let mut last_failure_signature: Option<String> = None;
-
-        for row in rows {
-            let event_type: String = row.get("event_type");
-            let metadata: serde_json::Value = row.get("metadata");
-
-            if event_type == "tool_authorization_decision" {
-                let decision = metadata
-                    .get("decision")
-                    .or_else(|| metadata.pointer("/tool_authorization/decision"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                if matches!(decision, "deny" | "terminate") {
-                    policy_denials = policy_denials.saturating_add(1);
-                }
-                continue;
-            }
-
-            if validation_streak_open {
-                let passed = metadata
-                    .get("success")
-                    .or_else(|| metadata.get("pass"))
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                if passed {
-                    validation_streak_open = false;
-                } else {
-                    consecutive_validation_failures =
-                        consecutive_validation_failures.saturating_add(1);
-                    if last_failure_signature.is_none() {
-                        last_failure_signature = metadata
-                            .get("failure_signature")
-                            .or_else(|| metadata.get("signature"))
-                            .or_else(|| metadata.get("failure_reason"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string);
-                    }
-                }
-            }
-        }
-
-        Ok((
-            Some(tid),
-            crate::fleet::TrajectorySignals {
-                consecutive_validation_failures,
-                policy_denials,
-                last_failure_signature,
-            },
-        ))
+        let events: Vec<(String, serde_json::Value)> = rows
+            .into_iter()
+            .map(|row| (row.get("event_type"), row.get("metadata")))
+            .collect();
+        let signals = parse_trajectory_signals(&events);
+        Ok((resolved_tid, signals))
     }
     .await;
     crate::telemetry::record_db_query(
@@ -250,4 +222,95 @@ pub async fn recent_trajectory_signals(
         result.is_ok(),
     );
     result
+}
+
+pub(crate) fn parse_trajectory_signals(
+    events: &[(String, serde_json::Value)],
+) -> crate::fleet::TrajectorySignals {
+    let mut consecutive_validation_failures: u32 = 0;
+    let mut validation_streak_open = true;
+    let mut policy_denials: u32 = 0;
+    let mut last_failure_signature: Option<String> = None;
+
+    for (event_type, metadata) in events {
+        if event_type == "tool_authorization_decision" {
+            let decision = metadata
+                .get("decision")
+                .or_else(|| metadata.pointer("/tool_authorization/decision"))
+                .or_else(|| metadata.pointer("/payload/decision"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if matches!(decision, "deny" | "terminate") {
+                policy_denials = policy_denials.saturating_add(1);
+            }
+            continue;
+        }
+
+        if validation_streak_open {
+            let passed = metadata
+                .get("success")
+                .or_else(|| metadata.get("pass"))
+                .or_else(|| metadata.pointer("/payload/success"))
+                .or_else(|| metadata.pointer("/payload/pass"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if passed {
+                validation_streak_open = false;
+            } else {
+                consecutive_validation_failures = consecutive_validation_failures.saturating_add(1);
+                if last_failure_signature.is_none() {
+                    last_failure_signature = metadata
+                        .get("failure_signature")
+                        .or_else(|| metadata.get("signature"))
+                        .or_else(|| metadata.get("failure_reason"))
+                        .or_else(|| metadata.pointer("/payload/failure_signature"))
+                        .or_else(|| metadata.pointer("/payload/signature"))
+                        .or_else(|| metadata.pointer("/payload/failure_reason"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != "unknown")
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+
+    crate::fleet::TrajectorySignals {
+        consecutive_validation_failures,
+        policy_denials,
+        last_failure_signature,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_nested_payload_validation_failures_and_stops_at_pass() {
+        let events = vec![
+            (
+                "test_result".to_string(),
+                json!({"repo": "r", "payload": {"success": false, "signature": "cargo_test_fail"}}),
+            ),
+            (
+                "test_result".to_string(),
+                json!({"repo": "r", "payload": {"success": false, "signature": "unknown"}}),
+            ),
+            (
+                "validation_result".to_string(),
+                json!({"repo": "r", "payload": {"success": true}}),
+            ),
+            (
+                "test_result".to_string(),
+                json!({"repo": "r", "payload": {"success": false, "signature": "older_fail"}}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.consecutive_validation_failures, 2);
+        assert_eq!(
+            signals.last_failure_signature.as_deref(),
+            Some("cargo_test_fail")
+        );
+    }
 }
