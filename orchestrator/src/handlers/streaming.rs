@@ -8,7 +8,8 @@ use crate::handlers_stream_persistence::{
     persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
 };
 use crate::live_status::{
-    format_openai_reasoning_status_chunk, format_sse_comment_heartbeat, ActiveRequestGuard,
+    format_openai_reasoning_status_chunk, format_sse_comment_heartbeat,
+    openai_sse_chunk_has_model_token, openai_sse_chunk_is_done, ActiveRequestGuard,
     StreamFeedbackMeta,
 };
 use crate::proxy_support::UpstreamEndpoint;
@@ -38,7 +39,7 @@ pub(crate) async fn handle_streaming(
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: crate::client_capture::RawHttpCapture,
     feedback_meta: StreamFeedbackMeta,
-    live_guard: ActiveRequestGuard,
+    mut live_guard: ActiveRequestGuard,
 ) -> Response {
     let dispatch = match dispatch_openai_streaming(state, endpoint, req, finalizer).await {
         Ok(dispatch) => dispatch,
@@ -66,13 +67,16 @@ pub(crate) async fn handle_streaming(
         let mut tx_opt = Some(done_tx);
         let mut first_seen = false;
         let mut first_token_at = None;
+        let mut finalized = false;
+        let mut last_visible_progress_at = std::time::Instant::now();
+        let visible_progress_interval = std::time::Duration::from_secs(10);
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume the immediate first tick so the first heartbeat fires after one interval.
         heartbeat.tick().await;
 
         // Emit immediate routing status into `delta.reasoning_content` for `omp`, `pi`,
-        // and `crush` so the TUI thinking drawer lights up right away while vLLM prefills.
+        // and `crush` so the TUI thinking drawer lights up right away while upstream prefills.
         yield Ok::<Bytes, std::io::Error>(format_sse_comment_heartbeat(
             "prefill",
             &stream_meta.backend_id,
@@ -90,7 +94,7 @@ pub(crate) async fn handle_streaming(
                 next_chunk = bytes_stream.next() => {
                     match next_chunk {
                         Some(Ok(b)) => {
-                            if !first_seen && crate::litellm::sse_chunk_has_non_empty_data(&b) {
+                            if !first_seen && openai_sse_chunk_has_model_token(&b) {
                                 first_seen = true;
                                 first_token_at = Some(std::time::Instant::now());
                                 stream_finalizer.attempt_mut().first_token_at = first_token_at;
@@ -98,19 +102,45 @@ pub(crate) async fn handle_streaming(
                                 live_guard.mark_first_token();
                             }
                             if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
+                            let saw_done = openai_sse_chunk_is_done(&b);
+                            if saw_done && !finalized {
+                                // Finalize BEFORE yielding `[DONE]` because clients like `omp`
+                                // close the HTTP stream immediately upon receiving `[DONE]`,
+                                // dropping this generator before any post-yield code can run.
+                                finalized = true;
+                                stream_metrics.finish();
+                                let data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
+                                let raw = String::from_utf8_lossy(&data);
+                                let counters = crate::litellm::provider_counters_from_sse(&raw);
+                                let mut done_finalizer = stream_finalizer.clone();
+                                done_finalizer.attempt_mut().first_token_at = first_token_at;
+                                done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
+                                done_finalizer
+                                    .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
+                                    .await;
+                                live_guard.complete_ref(Some("ok".to_string()));
+                                if let Some(tx) = tx_opt.take() {
+                                    let _ = tx.send(data);
+                                }
+                                yield Ok::<Bytes, std::io::Error>(b);
+                                break;
+                            }
                             yield Ok::<Bytes, std::io::Error>(b);
                         }
                         Some(Err(e)) => {
-                            stream_metrics.fail("upstream_error");
-                            stream_finalizer
-                                .finalize(
-                                    crate::litellm::TerminalStatus::StreamError,
-                                    Some("upstream_error"),
-                                    Some(&e.to_string()),
-                                    crate::litellm::ProviderCacheCounters::default(),
-                                )
-                                .await;
-                            live_guard.fail(Some(e.to_string()));
+                            if !finalized {
+                                finalized = true;
+                                stream_metrics.fail("upstream_error");
+                                stream_finalizer
+                                    .finalize(
+                                        crate::litellm::TerminalStatus::StreamError,
+                                        Some("upstream_error"),
+                                        Some(&e.to_string()),
+                                        crate::litellm::ProviderCacheCounters::default(),
+                                    )
+                                    .await;
+                                live_guard.fail(Some(e.to_string()));
+                            }
                             yield Err(std::io::Error::other(e));
                             return;
                         }
@@ -126,22 +156,35 @@ pub(crate) async fn handle_streaming(
                         &stream_meta.backend_id,
                         elapsed_ms,
                     ));
+                    if !first_seen
+                        && stream_meta.emit_reasoning_status
+                        && last_visible_progress_at.elapsed() >= visible_progress_interval
+                    {
+                        last_visible_progress_at = std::time::Instant::now();
+                        let elapsed_secs = (elapsed_ms / 1000).max(1);
+                        yield Ok::<Bytes, std::io::Error>(format_openai_reasoning_status_chunk(
+                            &stream_meta.model,
+                            &stream_meta.prefill_progress_line(elapsed_secs),
+                        ));
+                    }
                 }
             }
         }
-        stream_metrics.finish();
-        let data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
-        let raw = String::from_utf8_lossy(&data);
-        let counters = crate::litellm::provider_counters_from_sse(&raw);
-        let mut done_finalizer = stream_finalizer.clone();
-        done_finalizer.attempt_mut().first_token_at = first_token_at;
-        done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
-        done_finalizer
-            .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
-            .await;
-        live_guard.complete(Some("ok".to_string()));
-        if let Some(tx) = tx_opt.take() {
-            let _ = tx.send(data);
+        if !finalized {
+            stream_metrics.finish();
+            let data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
+            let raw = String::from_utf8_lossy(&data);
+            let counters = crate::litellm::provider_counters_from_sse(&raw);
+            let mut done_finalizer = stream_finalizer.clone();
+            done_finalizer.attempt_mut().first_token_at = first_token_at;
+            done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
+            done_finalizer
+                .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
+                .await;
+            live_guard.complete(Some("ok".to_string()));
+            if let Some(tx) = tx_opt.take() {
+                let _ = tx.send(data);
+            }
         }
     };
 

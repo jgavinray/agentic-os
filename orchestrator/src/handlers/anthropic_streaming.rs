@@ -8,6 +8,7 @@ use crate::handlers_stream_persistence::{
     persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
 };
 use crate::live_status::{
+    anthropic_sse_chunk_has_model_token, anthropic_sse_chunk_is_done,
     format_anthropic_ping_heartbeat, ActiveRequestGuard, AnthropicStreamRewriter,
     StreamFeedbackMeta,
 };
@@ -83,6 +84,8 @@ pub(crate) async fn handle_streaming_anthropic(
         let mut tx_opt = Some(done_tx);
         let mut first_seen = false;
         let mut first_token_at = None;
+        let mut last_visible_progress_at = std::time::Instant::now();
+        let visible_progress_interval = std::time::Duration::from_secs(10);
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
@@ -92,7 +95,7 @@ pub(crate) async fn handle_streaming_anthropic(
 
         // Emit immediate routing feedback into Claude Code / Anthropic clients:
         // when `emit_reasoning_status` is enabled, open a valid `thinking` block at
-        // index 0 immediately so the UI shows routing status while vLLM prefills.
+        // index 0 immediately so the UI shows routing status while upstream prefills.
         if let Some(rw) = rewriter.as_mut() {
             yield Ok::<Bytes, std::io::Error>(rw.emit_preamble(&stream_meta));
         }
@@ -107,13 +110,14 @@ pub(crate) async fn handle_streaming_anthropic(
                 next_chunk = bytes_stream.next() => {
                     match next_chunk {
                         Some(Ok(b)) => {
-                            if !first_seen && crate::litellm::sse_chunk_has_non_empty_data(&b) {
+                            if !first_seen && anthropic_sse_chunk_has_model_token(&b) {
                                 first_seen = true;
                                 first_token_at = Some(std::time::Instant::now());
                                 stream_finalizer.attempt_mut().first_token_at = first_token_at;
                                 stream_metrics.first_token();
                                 live_guard.mark_first_token();
                             }
+                            let saw_done = anthropic_sse_chunk_is_done(&b);
                             // Preserve raw upstream bytes for usage/persistence accounting.
                             if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
                             if let Some(rw) = rewriter.as_mut() {
@@ -122,6 +126,9 @@ pub(crate) async fn handle_streaming_anthropic(
                                 }
                             } else {
                                 yield Ok::<Bytes, std::io::Error>(b);
+                            }
+                            if saw_done {
+                                break;
                             }
                         }
                         Some(Err(e)) => {
@@ -150,6 +157,15 @@ pub(crate) async fn handle_streaming_anthropic(
                         &stream_meta.backend_id,
                         elapsed_ms,
                     ));
+                    if !first_seen && last_visible_progress_at.elapsed() >= visible_progress_interval {
+                        if let Some(rw) = rewriter.as_ref() {
+                            let elapsed_secs = (elapsed_ms / 1000).max(1);
+                            if let Some(frame) = rw.emit_progress(&stream_meta.prefill_progress_line(elapsed_secs)) {
+                                last_visible_progress_at = std::time::Instant::now();
+                                yield Ok::<Bytes, std::io::Error>(frame);
+                            }
+                        }
+                    }
                 }
             }
         }
