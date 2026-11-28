@@ -49,6 +49,7 @@ pub use sessions::{
 pub use trajectory::{
     get_event_chain_by_event_id, get_trajectory, get_trajectory_attempts, get_trajectory_result,
     idle_trajectory_ids, latest_trajectory_event_for_session, order_event_chain,
+    recent_trajectory_signals,
 };
 pub use trajectory_results::emit_trajectory_result_once;
 pub use types::{

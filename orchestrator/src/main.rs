@@ -30,9 +30,18 @@ async fn main() -> Result<(), anyhow::Error> {
     if config.execution_feedback_enabled {
         db::warn_if_legacy_signature_backfill_pending(&pool).await?;
     }
-    qdrant::init(&config.qdrant_url).await?;
+    if let Some(qdrant_url) = config.qdrant_url.as_deref() {
+        if let Err(e) = qdrant::init(qdrant_url).await {
+            tracing::warn!(
+                qdrant_url,
+                "qdrant init failed; continuing with Postgres FTS only: {e}"
+            );
+        }
+    } else {
+        tracing::info!("QDRANT_URL unset; Qdrant semantic vector store disabled");
+    }
 
-    let embedder = startup_runtime::load_embedder(&config.embed_model_path);
+    let embedder = startup_runtime::load_embedder(config.embed_model_path.as_deref());
     let sentiment_classifier = startup_runtime::load_sentiment_classifier_from_env();
     let (http, http_stream) =
         startup_runtime::build_http_clients(config.litellm_request_timeout_secs)?;
@@ -87,15 +96,32 @@ async fn main() -> Result<(), anyhow::Error> {
         classification_routing_enabled: config.classification_routing_enabled,
         route_model_small: config.route_model_small,
         route_model_strong: config.route_model_strong,
+        prefix_mode: config.prefix_mode,
+        fleet: orchestrator::fleet::FleetRouter::new(config.fleet_config, config.prefix_mode),
         prometheus,
         metrics,
     });
 
-    startup_backfill::run_startup_harness_feedback_backfill(&state).await;
-    startup_backfill::run_startup_request_classification_backfill(&state).await?;
-    startup_backfill::run_startup_feature_backfill(&state).await?;
+    if config.startup_backfill_blocking {
+        startup_backfill::run_startup_harness_feedback_backfill(&state).await;
+        startup_backfill::run_startup_request_classification_backfill(&state).await?;
+        startup_backfill::run_startup_feature_backfill(&state).await?;
+    } else {
+        let backfill_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            startup_backfill::run_startup_harness_feedback_backfill(&backfill_state).await;
+            if let Err(e) =
+                startup_backfill::run_startup_request_classification_backfill(&backfill_state).await
+            {
+                tracing::warn!("background request classification backfill failed: {e}");
+            }
+            if let Err(e) = startup_backfill::run_startup_feature_backfill(&backfill_state).await {
+                tracing::warn!("background feature backfill failed: {e}");
+            }
+        });
+    }
 
-    if config.summarizer_enabled {
+    if config.summarizer_enabled && !state.summarizer_url.is_empty() {
         tracing::info!(
             target: "summarizer",
             endpoint = %state.summarizer_url,

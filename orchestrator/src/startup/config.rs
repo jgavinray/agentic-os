@@ -7,8 +7,8 @@ use crate::{feature_extraction, sampling, state};
 pub struct StartupConfig {
     pub db_url: String,
     pub capture_db_url: Option<String>,
-    pub qdrant_url: String,
-    pub litellm_url: String,
+    pub qdrant_url: Option<String>,
+    pub litellm_url: Option<String>,
     pub litellm_key: String,
     pub api_keys: Vec<(String, String)>,
     pub default_model: String,
@@ -39,32 +39,44 @@ pub struct StartupConfig {
     pub operational_constraints_token_budget: usize,
     pub background_work_concurrency: usize,
     pub litellm_request_timeout_secs: u64,
-    pub embed_model_path: String,
+    pub embed_model_path: Option<String>,
+    pub startup_backfill_blocking: bool,
+    pub prefix_mode: crate::fleet::PrefixMode,
+    pub fleet_config: crate::fleet::FleetConfig,
 }
 
 pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
     let db_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let capture_db_url = startup_env::optional_trimmed_env("CAPTURE_DATABASE_URL");
-    let qdrant_url = env::var("QDRANT_URL").expect("QDRANT_URL must be set");
-    let litellm_url = env::var("LITELLM_URL")
-        .expect("LITELLM_URL must be set")
-        .trim_end_matches('/')
-        .to_string();
-    let litellm_key = env::var("LITELLM_KEY").expect("LITELLM_KEY must be set");
+    let qdrant_url = startup_env::optional_trimmed_url_env("QDRANT_URL");
+    let litellm_url = startup_env::optional_trimmed_url_env("LITELLM_URL");
+    let litellm_key = startup_env::optional_trimmed_env("LITELLM_KEY").unwrap_or_default();
     // BUG-12: canonical model name matches litessh-prompt.md
     let default_model =
         env::var("DEFAULT_MODEL").unwrap_or_else(|_| "qwen36-35b-heretic".to_string());
-    let summarizer_url = env::var("SUMMARIZER_BASE_URL")
-        .unwrap_or_else(|_| litellm_url.clone())
-        .trim_end_matches('/')
-        .to_string();
+    let explicit_summarizer_url = startup_env::optional_trimmed_url_env("SUMMARIZER_BASE_URL");
+    let summarizer_default_enabled = explicit_summarizer_url.is_some();
+    let summarizer_url = explicit_summarizer_url
+        .or_else(|| litellm_url.clone())
+        .unwrap_or_default();
     let summarizer_key = startup_env::optional_trimmed_env("SUMMARIZER_KEY").or_else(|| {
-        if summarizer_url == litellm_url {
+        if litellm_url.as_deref() == Some(summarizer_url.as_str()) && !litellm_key.is_empty() {
             Some(litellm_key.clone())
         } else {
             None
         }
     });
+
+    let fleet_config = crate::fleet::FleetConfig::load_from_env()?.unwrap_or_default();
+    let default_prefix_mode = if !fleet_config.is_empty() {
+        crate::fleet::PrefixMode::Strict
+    } else {
+        crate::fleet::PrefixMode::Legacy
+    };
+    let prefix_mode = startup_env::optional_trimmed_env("PREFIX_MODE")
+        .and_then(|v| crate::fleet::PrefixMode::parse_env(&v))
+        .or(fleet_config.default_prefix_mode)
+        .unwrap_or(default_prefix_mode);
 
     Ok(StartupConfig {
         db_url,
@@ -115,7 +127,7 @@ pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
         prefix_cache_canary_namespace_allowlist: startup_env::comma_list_env(
             "PREFIX_CACHE_CANARY_NAMESPACE_ALLOWLIST",
         ),
-        summarizer_enabled: startup_env::bool_env("SUMMARIZER_ENABLED", true),
+        summarizer_enabled: startup_env::bool_env("SUMMARIZER_ENABLED", summarizer_default_enabled),
         operational_constraints_token_budget:
             feature_extraction::operational_constraints_token_budget_from_env(),
         background_work_concurrency: startup_env::parsed_env_min(
@@ -128,6 +140,9 @@ pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
             300,
             1,
         ),
-        embed_model_path: env::var("EMBED_MODEL_PATH").expect("EMBED_MODEL_PATH must be set"),
+        embed_model_path: startup_env::optional_trimmed_env("EMBED_MODEL_PATH"),
+        startup_backfill_blocking: startup_env::bool_env("STARTUP_BACKFILL_BLOCKING", false),
+        prefix_mode,
+        fleet_config,
     })
 }

@@ -29,8 +29,10 @@ pub(crate) fn spawn_feature_extraction(
 }
 
 pub(crate) fn spawn_qdrant_index_event(state: &AppState, event: db::AgentEvent) {
-    let embedder = state.embedder.clone();
-    let qdrant_url = state.qdrant_url.clone();
+    let (Some(embedder), Some(qdrant_url)) = (state.embedder.clone(), state.qdrant_url.clone())
+    else {
+        return;
+    };
     spawn_bounded_background(state, "qdrant_index_event", async move {
         let event_id = event.id.clone();
         let event_type = event.event_type.clone();
@@ -53,8 +55,8 @@ pub(crate) fn spawn_trajectory_result_emit(
     spawn_bounded_background(state, "trajectory_result_emit", async move {
         if let Err(e) = db::emit_trajectory_result_once(
             &state_bg.pool,
-            &state_bg.embedder,
-            &state_bg.qdrant_url,
+            state_bg.embedder.as_deref(),
+            state_bg.qdrant_url.as_deref(),
             trajectory_id,
             Some(reason),
         )

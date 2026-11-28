@@ -46,7 +46,13 @@ pub(crate) async fn persist_model_response_event(
         error_type: None,
         error_description: None,
     };
-    match db::append_event_from_request(&state.pool, &state.embedder, &state.qdrant_url, &req).await
+    match db::append_event_from_request(
+        &state.pool,
+        state.embedder.as_deref(),
+        state.qdrant_url.as_deref(),
+        &req,
+    )
+    .await
     {
         Ok((event_id, _)) => {
             spawn_feature_extraction(state, repo, session_id, Some(trajectory.trajectory_id));

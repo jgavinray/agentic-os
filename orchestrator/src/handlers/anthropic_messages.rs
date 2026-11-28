@@ -105,16 +105,17 @@ pub async fn messages(
         }
     };
     let reasoning_selection = local_reasoning_selection(&headers, &payload);
+    let explicit_backend_id = headers
+        .get("x-agent-backend")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     let model = payload
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or(&state.default_model)
         .to_string();
 
-    let route = litellm_route(&state, &namespace, Some(&model));
-    // Stay in Anthropic format — no translation.
-    let mut req =
-        prepare_anthropic_litellm_request(payload, &route.routed_model, reasoning_selection);
     let session_id = find_or_create_capture_session(&state, &repo, &task).await;
     let (request_classification, mut request_policy) = classify_and_derive_request_policy(
         &repo,
@@ -122,30 +123,127 @@ pub async fn messages(
         &user_content,
         state.capture_pool.is_some(),
     );
-    let classification_routing_metadata = if state.classification_routing_enabled {
-        crate::request_classification::classification_model_override(
-            request_classification.recommended_route,
-            state.route_model_small.as_deref(),
-            state.route_model_strong.as_deref(),
-        )
-        .map(|routed_model| {
-            tracing::info!(
+    let (active_trajectory_id, trajectory_signals) =
+        crate::db::recent_trajectory_signals(&state.pool, session_id.as_deref(), None)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(repo = %repo, "failed to load trajectory escalation signals: {e}");
+                (None, crate::fleet::TrajectorySignals::default())
+            });
+    let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
+    let fleet_target = match state.fleet.resolve(&crate::fleet::RouteRequest {
+        requested_model: Some(&model),
+        explicit_backend_id,
+        trajectory_id: active_trajectory_id,
+        user_content: &user_content,
+        intent: Some(request_classification.intent),
+        recommended_route: Some(request_classification.recommended_route),
+        base_effort,
+        signals: &trajectory_signals,
+        payload: &payload,
+        is_anthropic_endpoint: true,
+    }) {
+        Ok(target) => target,
+        Err(kv_err) => {
+            tracing::warn!(
                 endpoint = "messages",
-                route = request_classification.recommended_route.as_str(),
-                model = %routed_model,
-                "classification routing override"
+                backend_id = %kv_err.backend_id,
+                estimated_prompt_tokens = kv_err.estimated_prompt_tokens,
+                max_safe_prompt_tokens = kv_err.max_safe_prompt_tokens,
+                "rejecting request: exceeds backend KV safety guard"
             );
-            req["model"] = serde_json::Value::String(routed_model.clone());
-            serde_json::json!({
-                "classification_routing": {
-                    "recommended_route": request_classification.recommended_route.as_str(),
-                    "model": routed_model,
-                }
-            })
-        })
-    } else {
-        None
+            return anthropic::error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "kv_guard_exceeded",
+                kv_err.to_string(),
+            );
+        }
     };
+
+    let (route, upstream_endpoint, effective_prefix_mode, sanitize_for_litellm, fleet_metadata) =
+        if let Some(target) = fleet_target.as_ref() {
+            let route = crate::litellm::RouteSelection {
+                routed_model: target.backend.model.clone(),
+                selected_route: format!("fleet:{}", target.backend.id),
+                selection_reason: target.selection_reason.clone(),
+                policy_version: "fleet-routing-v1".to_string(),
+            };
+            let ep = crate::proxy_support::UpstreamEndpoint::from_backend(&target.backend);
+            let is_litellm = target.backend.kind == crate::fleet::BackendKind::LiteLlm;
+            let meta = Some(serde_json::json!({
+                "fleet_routing": {
+                    "backend_id": target.backend.id,
+                    "model": target.backend.model,
+                    "family": target.backend.effective_family().as_str(),
+                    "role": target.role.as_str(),
+                    "effort": target.effort.as_str(),
+                    "prefix_mode": target.prefix_mode.as_str(),
+                    "selection_reason": target.selection_reason,
+                    "escalated": target.escalation.escalated,
+                    "escalation_reason": target.escalation.reason,
+                    "matched_risk_profiles": target.escalation.matched_risk_profiles,
+                    "estimated_prompt_tokens": target.estimated_prompt_tokens,
+                    "signals": trajectory_signals,
+                }
+            }));
+            (route, ep, target.prefix_mode, is_litellm, meta)
+        } else {
+            let route = litellm_route(&state, &namespace, Some(&model));
+            let Some(ep) = crate::proxy_support::UpstreamEndpoint::from_litellm(&state) else {
+                return anthropic::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "api_error",
+                    "no upstream inference backend configured (set FLEET_CONFIG_PATH or LITELLM_URL)",
+                );
+            };
+            let meta = Some(serde_json::json!({
+                "prefix_mode": state.prefix_mode.as_str(),
+            }));
+            (route, ep, state.prefix_mode, true, meta)
+        };
+
+    // Stay in Anthropic format — no translation.
+    let mut req = prepare_anthropic_litellm_request(
+        payload.clone(),
+        &route.routed_model,
+        reasoning_selection,
+        effective_prefix_mode,
+        sanitize_for_litellm,
+    );
+    if let Some(target) = fleet_target.as_ref() {
+        crate::fleet::apply_model_adapter(
+            &mut req,
+            &target.backend,
+            target.effort,
+            true,
+            target.prefix_mode,
+        );
+    }
+    let classification_routing_metadata =
+        if fleet_target.is_none() && state.classification_routing_enabled {
+            crate::request_classification::classification_model_override(
+                request_classification.recommended_route,
+                state.route_model_small.as_deref(),
+                state.route_model_strong.as_deref(),
+            )
+            .map(|routed_model| {
+                tracing::info!(
+                    endpoint = "messages",
+                    route = request_classification.recommended_route.as_str(),
+                    model = %routed_model,
+                    "classification routing override"
+                );
+                req["model"] = serde_json::Value::String(routed_model.clone());
+                serde_json::json!({
+                    "classification_routing": {
+                        "recommended_route": request_classification.recommended_route.as_str(),
+                        "model": routed_model,
+                    }
+                })
+            })
+        } else {
+            None
+        };
     let trajectory_evidence = crate::tool_mediation::trajectory_tool_evidence(&req);
     if crate::tool_mediation::broaden_policy_for_observed_edits(
         &trajectory_evidence,
@@ -156,7 +254,8 @@ pub async fn messages(
             "policy broadened: trajectory history shows edit tool use"
         );
     }
-    let tool_mediation_metadata = if state.tool_mediation_enabled {
+    let strict_prefix = effective_prefix_mode == crate::fleet::PrefixMode::Strict;
+    let tool_mediation_metadata = if state.tool_mediation_enabled && !strict_prefix {
         // Same policy-aware shaping as the OpenAI endpoint, but applied to the
         // Anthropic `tools` shape. The payload stays Anthropic-formatted all the
         // way through this handler.
@@ -188,7 +287,11 @@ pub async fn messages(
     } else {
         None
     };
-    let envelope_guidance = crate::orchestration_policy::envelope_guidance(&request_policy);
+    let envelope_guidance = if strict_prefix {
+        None
+    } else {
+        crate::orchestration_policy::envelope_guidance(&request_policy)
+    };
     if let Some(envelope) = envelope_guidance.as_deref() {
         crate::system_context::inject_system_context_anthropic(&mut req, envelope);
     }
@@ -201,25 +304,39 @@ pub async fn messages(
     let validation_gate =
         crate::tool_mediation::evaluate_validation_gate(&trajectory_evidence, &request_policy);
     if let Some(nudge) = validation_gate.nudge.as_deref() {
-        crate::system_context::inject_system_context_anthropic(&mut req, nudge);
+        if strict_prefix {
+            crate::system_context::append_user_tail_context_anthropic(&mut req, nudge);
+        } else {
+            crate::system_context::inject_system_context_anthropic(&mut req, nudge);
+        }
     }
     let validation_gate_metadata = validation_gate.metadata;
-    let execution_plan =
-        crate::request_classification::execution_plan(&user_content, &request_classification);
+    let execution_plan = if strict_prefix {
+        None
+    } else {
+        crate::request_classification::execution_plan(&user_content, &request_classification)
+    };
     let execution_plan_metadata = execution_plan.as_ref().map(|plan| plan.metadata.clone());
     if let Some(plan) = execution_plan {
         crate::system_context::inject_system_context_anthropic(&mut req, &plan.guidance);
     }
-    let runtime_prompt_intervention =
-        crate::prompt_intervention_runtime::build_runtime_prompt_intervention_from_request(&req);
-    if let Some(guidance) = runtime_prompt_intervention.guidance.as_deref() {
-        crate::system_context::inject_system_context_anthropic(&mut req, guidance);
-    }
-    let prompt_intervention_metadata = Some(runtime_prompt_intervention.metadata.clone());
+    let prompt_intervention_metadata = if strict_prefix {
+        None
+    } else {
+        let runtime_prompt_intervention =
+            crate::prompt_intervention_runtime::build_runtime_prompt_intervention_from_request(
+                &req,
+            );
+        if let Some(guidance) = runtime_prompt_intervention.guidance.as_deref() {
+            crate::system_context::inject_system_context_anthropic(&mut req, guidance);
+        }
+        Some(runtime_prompt_intervention.metadata.clone())
+    };
     let baseline_metadata = Some(serde_json::json!({
         "baseline_arm": baseline_arm.as_str(),
     }));
     let request_metadata = merge_request_metadata([
+        fleet_metadata,
         tool_mediation_metadata,
         envelope_metadata,
         validation_gate_metadata,
@@ -236,18 +353,26 @@ pub async fn messages(
         request_metadata.clone(),
     )
     .await;
-    let (context_pack_id, context_pack_hash) = pack_context_into_anthropic_req(
-        &state,
-        &mut req,
-        session_id.as_deref(),
-        &repo,
-        &task,
-        trajectory,
-        request_event_id,
-        Some(&request_classification),
-        Some(&request_policy),
-    )
-    .await;
+    if let (Some(tid), Some(target)) = (trajectory.map(|t| t.trajectory_id), fleet_target.as_ref())
+    {
+        state.fleet.pin_sticky(tid, &target.backend.id);
+    }
+    let (context_pack_id, context_pack_hash) = if strict_prefix {
+        (None, None)
+    } else {
+        pack_context_into_anthropic_req(
+            &state,
+            &mut req,
+            session_id.as_deref(),
+            &repo,
+            &task,
+            trajectory,
+            request_event_id,
+            Some(&request_classification),
+            Some(&request_policy),
+        )
+        .await
+    };
     let correlation_id = trajectory
         .map(|trajectory| trajectory.trajectory_id)
         .or_else(|| state.execution_feedback_enabled.then(uuid::Uuid::new_v4));
@@ -267,12 +392,14 @@ pub async fn messages(
         context_pack_hash.clone(),
         Some(baseline_arm.as_str().to_string()),
         reasoning_selection,
+        upstream_endpoint.vllm_metrics_url.as_deref(),
     )
     .await;
 
     if is_stream {
         return handle_streaming_anthropic(
             &state,
+            &upstream_endpoint,
             req,
             user_content,
             repo,
@@ -294,6 +421,7 @@ pub async fn messages(
 
     handle_anthropic_non_streaming(
         &state,
+        &upstream_endpoint,
         req,
         repo,
         task,

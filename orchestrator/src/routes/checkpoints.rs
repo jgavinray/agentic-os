@@ -50,8 +50,8 @@ pub async fn checkpoint(
 
     let (event_id, qdrant_indexed) = match db::append_event_from_request(
         &state.pool,
-        &state.embedder,
-        &state.qdrant_url,
+        state.embedder.as_deref(),
+        state.qdrant_url.as_deref(),
         &event,
     )
     .await

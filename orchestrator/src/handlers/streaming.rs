@@ -7,6 +7,7 @@ use crate::handlers_openai_upstream::dispatch_openai_streaming;
 use crate::handlers_stream_persistence::{
     persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
 };
+use crate::proxy_support::UpstreamEndpoint;
 use crate::sse::extract_token_usage_from_sse;
 use crate::state::AppState;
 use crate::telemetry;
@@ -16,6 +17,7 @@ pub(crate) use crate::handlers_anthropic_streaming::handle_streaming_anthropic;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_streaming(
     state: &AppState,
+    endpoint: &UpstreamEndpoint,
     req: Value,
     repo: String,
     task: String,
@@ -32,7 +34,7 @@ pub(crate) async fn handle_streaming(
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: crate::client_capture::RawHttpCapture,
 ) -> Response {
-    let dispatch = match dispatch_openai_streaming(state, req, finalizer).await {
+    let dispatch = match dispatch_openai_streaming(state, endpoint, req, finalizer).await {
         Ok(dispatch) => dispatch,
         Err(response) => return response,
     };

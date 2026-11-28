@@ -76,8 +76,8 @@ pub(crate) fn persist_tool_authorization_event(
     spawn_bounded_background(state, "tool_authorization_event", async move {
         match db::append_event_from_request(
             &state_bg.pool,
-            &state_bg.embedder,
-            &state_bg.qdrant_url,
+            state_bg.embedder.as_deref(),
+            state_bg.qdrant_url.as_deref(),
             &event,
         )
         .await

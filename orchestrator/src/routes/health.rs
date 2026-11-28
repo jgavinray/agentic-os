@@ -32,38 +32,64 @@ pub async fn health_ready(
         unhealthy.push("postgres");
     }
 
-    let qdrant_started = std::time::Instant::now();
-    if http
-        .get(format!("{}/collections", state.qdrant_url))
-        .send()
-        .await
-        .map(|r| {
-            let status = r.status();
-            telemetry::record_qdrant_request(
-                "health",
-                qdrant_started.elapsed(),
-                &status.as_u16().to_string(),
-            );
-            status.is_success()
-        })
-        .unwrap_or(false)
-    {
-        healthy.push("qdrant");
-    } else {
-        unhealthy.push("qdrant");
+    if let Some(qdrant_url) = state.qdrant_url.as_deref() {
+        let qdrant_started = std::time::Instant::now();
+        if http
+            .get(format!("{qdrant_url}/collections"))
+            .send()
+            .await
+            .map(|r| {
+                let status = r.status();
+                telemetry::record_qdrant_request(
+                    "health",
+                    qdrant_started.elapsed(),
+                    &status.as_u16().to_string(),
+                );
+                status.is_success()
+            })
+            .unwrap_or(false)
+        {
+            healthy.push("qdrant");
+        } else {
+            unhealthy.push("qdrant");
+        }
     }
 
-    // LITELLM_URL already includes /v1 - no extra path segment needed here.
-    if http
-        .get(format!("{}/models", state.litellm_url))
-        .send()
-        .await
-        .map(|r| r.status().is_success() || r.status() == 401)
-        .unwrap_or(false)
-    {
-        healthy.push("litellm");
-    } else {
-        unhealthy.push("litellm");
+    // Check direct fleet backends when configured, otherwise check LiteLLM.
+    let fleet_backends = state.fleet.enabled_backends();
+    if !fleet_backends.is_empty() {
+        let mut any_fleet_ready = false;
+        for backend in &fleet_backends {
+            let mut req_builder = http.get(format!("{}/models", backend.trimmed_base_url()));
+            if !backend.api_key.is_empty() {
+                req_builder = req_builder.bearer_auth(&backend.api_key);
+            }
+            let ok = req_builder
+                .send()
+                .await
+                .map(|r| r.status().is_success() || r.status() == 401)
+                .unwrap_or(false);
+            if ok {
+                any_fleet_ready = true;
+            }
+        }
+        if any_fleet_ready {
+            healthy.push("fleet");
+        } else {
+            unhealthy.push("fleet");
+        }
+    } else if let Some(litellm_url) = state.litellm_url.as_deref() {
+        if http
+            .get(format!("{litellm_url}/models"))
+            .send()
+            .await
+            .map(|r| r.status().is_success() || r.status() == 401)
+            .unwrap_or(false)
+        {
+            healthy.push("litellm");
+        } else {
+            unhealthy.push("litellm");
+        }
     }
 
     if !unhealthy.is_empty() {
@@ -93,7 +119,35 @@ pub async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap)
             .into_response();
     }
 
-    let url = format!("{}/models", state.litellm_url);
+    if !state.fleet.is_empty() {
+        let data: Vec<Value> = state
+            .fleet
+            .enabled_backends()
+            .into_iter()
+            .map(|b| {
+                serde_json::json!({
+                    "id": b.id,
+                    "object": "model",
+                    "owned_by": b.kind.as_str(),
+                    "served_model": b.model,
+                    "family": b.effective_family().as_str(),
+                    "roles": b.roles,
+                    "prefix_mode": b.effective_prefix_mode(state.prefix_mode).as_str(),
+                    "healthy": state.fleet.is_healthy(&b.id),
+                })
+            })
+            .collect();
+        return axum::Json(serde_json::json!({
+            "data": data,
+            "object": "list"
+        }))
+        .into_response();
+    }
+
+    let Some(litellm_url) = state.litellm_url.as_deref() else {
+        return fallback_model_list(&state).into_response();
+    };
+    let url = format!("{litellm_url}/models");
     let started = std::time::Instant::now();
     match state
         .http

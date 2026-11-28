@@ -35,8 +35,8 @@ pub(crate) fn maybe_write_context_pack_event(
     spawn_bounded_background(state, "context_pack_event", async move {
         if let Err(e) = db::append_execution_event(
             &state_bg.pool,
-            &state_bg.embedder,
-            &state_bg.qdrant_url,
+            state_bg.embedder.as_deref(),
+            state_bg.qdrant_url.as_deref(),
             event,
         )
         .await

@@ -9,13 +9,14 @@ use crate::handlers_openai_persistence::{
     persist_openai_exchange, persist_openai_trajectory_response,
 };
 use crate::handlers_usage::record_success_usage;
-use crate::proxy_support::dispatch_non_streaming_raw;
+use crate::proxy_support::{dispatch_non_streaming_raw, UpstreamEndpoint};
 use crate::state::{AppState, TokenUsage};
 use crate::trajectory::TrajectoryContext;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_openai_non_streaming(
     state: &Arc<AppState>,
+    endpoint: &UpstreamEndpoint,
     req: Value,
     repo: String,
     task: String,
@@ -32,7 +33,7 @@ pub(crate) async fn handle_openai_non_streaming(
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: RawHttpCapture,
 ) -> Response {
-    match dispatch_non_streaming_raw(state, &req, &finalizer).await {
+    match dispatch_non_streaming_raw(state, endpoint, &req, &finalizer).await {
         Ok((val, latency_ms)) => {
             record_json_success_capture(state, capture, &val).await;
             let usage = TokenUsage::from_openai_value(&val);

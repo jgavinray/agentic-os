@@ -6,7 +6,7 @@ use crate::db_types::AgentEvent;
 
 pub use crate::db_trajectory_queries::{
     get_trajectory, get_trajectory_attempts, get_trajectory_result, idle_trajectory_ids,
-    latest_trajectory_event_for_session,
+    latest_trajectory_event_for_session, recent_trajectory_signals,
 };
 
 pub async fn get_event_chain_by_event_id(

@@ -5,8 +5,8 @@ use crate::db_types::AgentEvent;
 
 pub async fn emit_trajectory_result_once(
     pool: &Pool,
-    embedder: &crate::embedder::Embedder,
-    qdrant_url: &str,
+    embedder: Option<&crate::embedder::Embedder>,
+    qdrant_url: Option<&str>,
     trajectory_id: Uuid,
     boundary_reason: Option<crate::trajectory::BoundaryReason>,
 ) -> Result<bool, anyhow::Error> {
@@ -31,15 +31,17 @@ pub async fn emit_trajectory_result_once(
     let inserted = insert_trajectory_result_event(pool, &result_event).await?;
     if inserted {
         crate::telemetry::record_trajectory_result(&summary);
-        let _ = crate::qdrant::store_event(embedder, qdrant_url, &result_event)
-            .await
-            .map_err(|e| {
-                tracing::warn!(
-                    trajectory_id = %trajectory_id,
-                    "trajectory result stored in postgres but qdrant indexing failed: {e}"
-                );
-                e
-            });
+        if let (Some(embedder), Some(qdrant_url)) = (embedder, qdrant_url) {
+            let _ = crate::qdrant::store_event(embedder, qdrant_url, &result_event)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(
+                        trajectory_id = %trajectory_id,
+                        "trajectory result stored in postgres but qdrant indexing failed: {e}"
+                    );
+                    e
+                });
+        }
     }
     Ok(inserted)
 }

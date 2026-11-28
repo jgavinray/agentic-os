@@ -40,10 +40,10 @@ pub struct AppState {
     pub capture_pool: Option<Pool>,
     /// Optional CPU sentiment classifier for detecting negative user feedback.
     pub sentiment: Option<Arc<crate::sentiment::SentimentClassifier>>,
-    /// Qdrant base URL
-    pub qdrant_url: String,
-    /// LiteLLM base URL (must include /v1 suffix)
-    pub litellm_url: String,
+    /// Optional Qdrant base URL (semantic vector recall disabled when None)
+    pub qdrant_url: Option<String>,
+    /// Optional LiteLLM base URL (must include /v1 suffix; optional when using direct fleet)
+    pub litellm_url: Option<String>,
     /// LiteLLM API key
     pub litellm_key: String,
     /// Summarizer OpenAI-compatible base URL (must include /v1 suffix).
@@ -65,8 +65,8 @@ pub struct AppState {
     pub default_model: String,
     /// Default task when x-agent-task header is absent
     pub default_task: String,
-    /// In-process ONNX embedding model (snowflake-arctic-embed-l-v2.0).
-    pub embedder: Arc<crate::embedder::Embedder>,
+    /// Optional in-process ONNX embedding model (snowflake-arctic-embed-l-v2.0).
+    pub embedder: Option<Arc<crate::embedder::Embedder>>,
     /// Shared HTTP client for non-streaming upstream requests (has full timeouts)
     pub http: reqwest::Client,
     /// HTTP client for streaming upstream requests (no overall request timeout)
@@ -109,6 +109,10 @@ pub struct AppState {
     pub route_model_small: Option<String>,
     /// Model used for RecommendedRoute::StrongLocalModel when routing is on.
     pub route_model_strong: Option<String>,
+    /// Default prefix handling mode (`Strict` preserves KV cache; `Legacy` mutates system/tools).
+    pub prefix_mode: crate::fleet::PrefixMode,
+    /// Direct multi-backend fleet router (direct vLLM/OpenAI backends, sticky affinity, circuit breakers, KV guards).
+    pub fleet: crate::fleet::FleetRouter,
     /// Prometheus scrape handle.
     pub prometheus: metrics_exporter_prometheus::PrometheusHandle,
     /// JSON compatibility snapshot for legacy metrics callers.

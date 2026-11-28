@@ -7,6 +7,7 @@ use crate::handlers_anthropic_upstream::dispatch_anthropic_streaming_with_retry;
 use crate::handlers_stream_persistence::{
     persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
 };
+use crate::proxy_support::UpstreamEndpoint;
 use crate::sse::extract_token_usage_from_anthropic_sse;
 use crate::state::AppState;
 use crate::telemetry;
@@ -14,6 +15,7 @@ use crate::telemetry;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_streaming_anthropic(
     state: &AppState,
+    endpoint: &UpstreamEndpoint,
     req: Value,
     user_content: String,
     repo: String,
@@ -33,6 +35,7 @@ pub(crate) async fn handle_streaming_anthropic(
     let started = finalizer.attempt_mut().started_at;
     let dispatch = match dispatch_anthropic_streaming_with_retry(
         state,
+        endpoint,
         req,
         finalizer,
         request_event_id,

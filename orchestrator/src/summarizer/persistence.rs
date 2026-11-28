@@ -64,14 +64,16 @@ pub(crate) async fn persist_summary_event(
         summary_level: target_level,
     };
 
-    if let Err(e) =
-        crate::qdrant::store_event(&state.embedder, &state.qdrant_url, &summary_event).await
+    if let (Some(embedder), Some(qdrant_url)) =
+        (state.embedder.as_deref(), state.qdrant_url.as_deref())
     {
-        tracing::warn!(
-            target: "summarizer",
-            session_id = %session_id,
-            "qdrant embed failed for summary (event still stored): {e}"
-        );
+        if let Err(e) = crate::qdrant::store_event(embedder, qdrant_url, &summary_event).await {
+            tracing::warn!(
+                target: "summarizer",
+                session_id = %session_id,
+                "qdrant embed failed for summary (event still stored): {e}"
+            );
+        }
     }
 
     conn.execute(

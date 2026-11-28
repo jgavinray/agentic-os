@@ -25,7 +25,20 @@ pub async fn search(
     let query = req.get("q").and_then(|v| v.as_str()).unwrap_or("");
     let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
 
-    let results = match qdrant::search(&state.embedder, &state.qdrant_url, query, limit).await {
+    let (Some(embedder), Some(qdrant_url)) =
+        (state.embedder.as_deref(), state.qdrant_url.as_deref())
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "semantic_search_disabled",
+                "detail": "QDRANT_URL and EMBED_MODEL_PATH are not configured"
+            })),
+        )
+            .into_response();
+    };
+
+    let results = match qdrant::search(embedder, qdrant_url, query, limit).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("qdrant search failed: {e}");

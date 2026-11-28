@@ -77,19 +77,24 @@ pub async fn start_session_from_request(
 /// unavailable the event is still stored and `qdrant_indexed` is false.
 pub async fn append_event_from_request(
     pool: &Pool,
-    embedder: &crate::embedder::Embedder,
-    qdrant_url: &str,
+    embedder: Option<&crate::embedder::Embedder>,
+    qdrant_url: Option<&str>,
     req: &crate::state::AppendEventRequest,
 ) -> Result<(String, bool), anyhow::Error> {
     let event = event_from_append_request(req)?;
     let id = event.id.clone();
     crate::db::insert_event(pool, &event).await?;
-    let qdrant_indexed = match crate::qdrant::store_event(embedder, qdrant_url, &event).await {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(event_id = %id, "qdrant embedding failed, event stored in postgres only: {e}");
-            false
+    let qdrant_indexed = match (embedder, qdrant_url) {
+        (Some(embedder), Some(qdrant_url)) => {
+            match crate::qdrant::store_event(embedder, qdrant_url, &event).await {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(event_id = %id, "qdrant embedding failed, event stored in postgres only: {e}");
+                    false
+                }
+            }
         }
+        _ => false,
     };
 
     Ok((id, qdrant_indexed))

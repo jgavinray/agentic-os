@@ -1,0 +1,408 @@
+use serde_json::json;
+use uuid::Uuid;
+
+use super::*;
+use crate::request_classification_types::{RecommendedRoute, RequestIntent};
+
+fn sample_soe_fleet() -> FleetConfig {
+    FleetConfig {
+        default_prefix_mode: Some(PrefixMode::Strict),
+        backends: vec![
+            BackendConfig {
+                id: "qwen38-flash".to_string(),
+                kind: BackendKind::Vllm,
+                base_url: "http://hyper03:8001/v1".to_string(),
+                api_key: "local".to_string(),
+                model: "Qwen/Qwen3.8-Flash-Next".to_string(),
+                family: Some(ModelFamily::Qwen38Flash),
+                roles: vec![FleetRole::Fast, FleetRole::Subagent],
+                prefix_mode: Some(PrefixMode::Strict),
+                vllm_metrics_url: Some("http://hyper03:8001/metrics".to_string()),
+                max_model_len: Some(262_144),
+                max_prompt_len_fraction: Some(0.75),
+                kv_pool_tokens: None,
+                max_prompt_pool_fraction: None,
+                default_temperature: Some(0.6),
+                min_temperature: None,
+                supports_anthropic_messages: true,
+                enabled: true,
+            },
+            BackendConfig {
+                id: "deepseek-v41-flash".to_string(),
+                kind: BackendKind::Vllm,
+                base_url: "http://spark-head:8888/v1".to_string(),
+                api_key: "local".to_string(),
+                model: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+                family: Some(ModelFamily::DeepSeekV41Flash),
+                roles: vec![FleetRole::Coder],
+                prefix_mode: Some(PrefixMode::Strict),
+                vllm_metrics_url: Some("http://spark-head:8888/metrics".to_string()),
+                max_model_len: Some(262_144),
+                max_prompt_len_fraction: Some(0.75),
+                kv_pool_tokens: Some(853_921),
+                max_prompt_pool_fraction: Some(0.20),
+                default_temperature: Some(0.6),
+                min_temperature: Some(0.6),
+                supports_anthropic_messages: true,
+                enabled: true,
+            },
+            BackendConfig {
+                id: "glm53-flash".to_string(),
+                kind: BackendKind::Vllm,
+                base_url: "http://hyper03:8002/v1".to_string(),
+                api_key: "local".to_string(),
+                model: "zai-org/GLM-5.3-Flash".to_string(),
+                family: Some(ModelFamily::Glm53Flash),
+                roles: vec![FleetRole::Agent, FleetRole::Critic],
+                prefix_mode: Some(PrefixMode::Strict),
+                vllm_metrics_url: Some("http://hyper03:8002/metrics".to_string()),
+                max_model_len: Some(1_048_576),
+                max_prompt_len_fraction: Some(0.75),
+                kv_pool_tokens: None,
+                max_prompt_pool_fraction: None,
+                default_temperature: Some(0.7),
+                min_temperature: Some(0.6),
+                supports_anthropic_messages: true,
+                enabled: true,
+            },
+            BackendConfig {
+                id: "glm53".to_string(),
+                kind: BackendKind::Vllm,
+                base_url: "http://hyper03:8003/v1".to_string(),
+                api_key: "local".to_string(),
+                model: "zai-org/GLM-5.3".to_string(),
+                family: Some(ModelFamily::Glm53),
+                roles: vec![FleetRole::Heavy],
+                prefix_mode: Some(PrefixMode::Strict),
+                vllm_metrics_url: Some("http://hyper03:8003/metrics".to_string()),
+                max_model_len: Some(1_048_576),
+                max_prompt_len_fraction: Some(0.75),
+                kv_pool_tokens: None,
+                max_prompt_pool_fraction: None,
+                default_temperature: Some(0.7),
+                min_temperature: Some(0.6),
+                supports_anthropic_messages: true,
+                enabled: true,
+            },
+        ],
+        risk_profiles: vec![RiskProfile {
+            name: "infra_kernel".to_string(),
+            path_patterns: vec!["migrations/**".to_string(), "kernel/**".to_string()],
+            text_patterns: vec![
+                "roce".to_string(),
+                "nccl".to_string(),
+                "spinlock".to_string(),
+            ],
+            min_role: Some(FleetRole::Heavy),
+            min_effort: Some(ReasoningEffort::High),
+        }],
+    }
+}
+
+#[test]
+fn adapter_configures_glm53_flash_tool_loop_and_clamps_zero_temperature() {
+    let fleet = sample_soe_fleet();
+    let backend = &fleet.backends[2];
+    let mut req = json!({
+        "model": "claude-sonnet-4-6",
+        "temperature": 0.0,
+        "stream": true,
+        "tools": [{"type": "function", "function": {"name": "Read"}}],
+        "messages": [{"role": "user", "content": "check file"}]
+    });
+
+    apply_model_adapter(
+        &mut req,
+        backend,
+        ReasoningEffort::High,
+        false,
+        PrefixMode::Strict,
+    );
+
+    assert_eq!(req["model"], "zai-org/GLM-5.3-Flash");
+    assert_eq!(req["reasoning_effort"], "high");
+    assert_eq!(req["temperature"], 0.6);
+    assert_eq!(req["chat_template_kwargs"]["clear_thinking"], false);
+    assert_eq!(req["tool_stream"], true);
+}
+
+#[test]
+fn adapter_configures_deepseek_v41_numeric_reasoning_effort() {
+    let fleet = sample_soe_fleet();
+    let backend = &fleet.backends[1];
+    let mut req = json!({
+        "model": "claude-sonnet-4-6",
+        "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "patch the bug"}]
+    });
+
+    apply_model_adapter(
+        &mut req,
+        backend,
+        ReasoningEffort::High,
+        false,
+        PrefixMode::Strict,
+    );
+
+    assert_eq!(req["model"], "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], true);
+    assert_eq!(req["chat_template_kwargs"]["reasoning_effort"], 80);
+    assert!(req.get("reasoning_effort").is_none());
+    assert_eq!(req["temperature"], 0.6);
+}
+
+#[test]
+fn adapter_configures_qwen38_flash_thinking_budget() {
+    let fleet = sample_soe_fleet();
+    let backend = &fleet.backends[0];
+    let mut req = json!({
+        "model": "claude-haiku-4-5",
+        "messages": [{"role": "user", "content": "summarize diff"}]
+    });
+
+    apply_model_adapter(
+        &mut req,
+        backend,
+        ReasoningEffort::Low,
+        false,
+        PrefixMode::Strict,
+    );
+
+    assert_eq!(req["model"], "Qwen/Qwen3.8-Flash-Next");
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], true);
+    assert_eq!(req["thinking_token_budget"], 2048);
+}
+
+#[test]
+fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
+    let router = FleetRouter::new(sample_soe_fleet(), PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    let payload = json!({"messages": [{"role": "user", "content": "fix parser"}]});
+
+    // Turn 1: Coder role picks deepseek-v41-flash
+    let first = router
+        .resolve(&RouteRequest {
+            requested_model: Some("claude-sonnet-4-6"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content: "fix parser",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: Some(RecommendedRoute::SmallLocalModel),
+            base_effort: ReasoningEffort::Medium,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.backend.id, "deepseek-v41-flash");
+    assert_eq!(first.effort, ReasoningEffort::Medium);
+
+    // Turn 2: 2 validation failures -> bump effort, KEEP warm backend (sticky affinity!)
+    let two_failures = TrajectorySignals {
+        consecutive_validation_failures: 2,
+        policy_denials: 0,
+        last_failure_signature: Some("cargo_test_fail".to_string()),
+    };
+    let second = router
+        .resolve(&RouteRequest {
+            requested_model: Some("claude-sonnet-4-6"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content: "fix parser",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: Some(RecommendedRoute::SmallLocalModel),
+            base_effort: ReasoningEffort::Medium,
+            signals: &two_failures,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.backend.id, "deepseek-v41-flash");
+    assert_eq!(second.effort, ReasoningEffort::High);
+    assert!(second.escalation.escalated);
+    assert!(!second.escalation.break_sticky_affinity);
+
+    // Turn 3: 3 consecutive validation failures -> escalate tier to Agent (glm53-flash), break affinity
+    let three_failures = TrajectorySignals {
+        consecutive_validation_failures: 3,
+        policy_denials: 0,
+        last_failure_signature: Some("cargo_test_fail".to_string()),
+    };
+    let third = router
+        .resolve(&RouteRequest {
+            requested_model: Some("claude-sonnet-4-6"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content: "fix parser",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: Some(RecommendedRoute::SmallLocalModel),
+            base_effort: ReasoningEffort::Medium,
+            signals: &three_failures,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.backend.id, "glm53-flash");
+    assert_eq!(third.role, FleetRole::Agent);
+    assert_eq!(third.effort, ReasoningEffort::High);
+    assert!(third.escalation.break_sticky_affinity);
+}
+
+#[test]
+fn router_risk_profile_promotes_to_heavy_tier() {
+    let router = FleetRouter::new(sample_soe_fleet(), PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "debug nccl roce hang"}]});
+    let target = router
+        .resolve(&RouteRequest {
+            requested_model: Some("claude-haiku-4-5"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "debug nccl roce hang",
+            intent: Some(RequestIntent::Explain),
+            recommended_route: Some(RecommendedRoute::SmallLocalModel),
+            base_effort: ReasoningEffort::Low,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(target.backend.id, "glm53");
+    assert_eq!(target.role, FleetRole::Heavy);
+    assert_eq!(target.effort, ReasoningEffort::High);
+    assert_eq!(
+        target.escalation.matched_risk_profiles,
+        vec!["infra_kernel"]
+    );
+}
+
+#[test]
+fn kv_guard_spills_over_or_rejects_oversized_prompt() {
+    let mut fleet = sample_soe_fleet();
+    // Shrink deepseek-v41-flash's safe prompt limit to 100 tokens while glm53-flash stays huge.
+    fleet.backends[1].kv_pool_tokens = Some(400);
+    fleet.backends[1].max_prompt_pool_fraction = Some(0.25);
+    let router = FleetRouter::new(fleet, PrefixMode::Strict);
+
+    // ~200 tokens (>100 safe limit on deepseek-v41-flash)
+    let big_text = "x".repeat(700);
+    let payload = json!({"messages": [{"role": "user", "content": big_text}]});
+
+    let target = router
+        .resolve(&RouteRequest {
+            requested_model: Some("deepseek-v41-flash"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "big prompt",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+
+    // Spilled over from deepseek-v41-flash to a healthy backend with headroom.
+    assert_ne!(target.backend.id, "deepseek-v41-flash");
+
+    // When ALL backends have tight limits, KvGuardError is returned instead of wedging GPU.
+    let mut tiny_fleet = FleetConfig {
+        default_prefix_mode: Some(PrefixMode::Strict),
+        backends: vec![sample_soe_fleet().backends[1].clone()],
+        risk_profiles: vec![],
+    };
+    tiny_fleet.backends[0].kv_pool_tokens = Some(400);
+    tiny_fleet.backends[0].max_prompt_pool_fraction = Some(0.25);
+    let tight_router = FleetRouter::new(tiny_fleet, PrefixMode::Strict);
+    let err = tight_router
+        .resolve(&RouteRequest {
+            requested_model: Some("deepseek-v41-flash"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "big prompt",
+            intent: None,
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap_err();
+    assert_eq!(err.backend_id, "deepseek-v41-flash");
+    assert_eq!(err.max_safe_prompt_tokens, 100);
+}
+
+#[test]
+fn circuit_breaker_routes_around_unhealthy_backend() {
+    let router = FleetRouter::new(sample_soe_fleet(), PrefixMode::Strict);
+    router.record_failure("deepseek-v41-flash");
+    router.record_failure("deepseek-v41-flash");
+    router.record_failure("deepseek-v41-flash");
+    assert!(!router.is_healthy("deepseek-v41-flash"));
+
+    let payload = json!({"messages": [{"role": "user", "content": "implement feature"}]});
+    let target = router
+        .resolve(&RouteRequest {
+            requested_model: Some("claude-sonnet-4-6"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "implement feature",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+
+    // Falls back from Coder (deepseek-v41-flash, tripped) to Agent (glm53-flash).
+    assert_eq!(target.backend.id, "glm53-flash");
+
+    router.record_success("deepseek-v41-flash");
+    assert!(router.is_healthy("deepseek-v41-flash"));
+}
+
+#[test]
+fn strict_prefix_user_tail_keeps_system_and_tools_untouched() {
+    let mut req = json!({
+        "system": [{"type": "text", "text": "You are an engineer."}],
+        "tools": [{"name": "Read"}, {"name": "Bash"}],
+        "messages": [
+            {"role": "user", "content": "first turn"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "second turn"}
+        ]
+    });
+    let sys_before = req["system"].clone();
+    let tools_before = req["tools"].clone();
+
+    crate::system_context::append_user_tail_context_anthropic(
+        &mut req,
+        "Run cargo test before finishing.",
+    );
+
+    assert_eq!(req["system"], sys_before);
+    assert_eq!(req["tools"], tools_before);
+    assert_eq!(req["messages"][0]["content"], "first turn");
+    let last_blocks = req["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(last_blocks.len(), 2);
+    assert_eq!(last_blocks[0]["text"], "second turn");
+    assert_eq!(last_blocks[1]["text"], "Run cargo test before finishing.");
+}
+
+#[test]
+fn fleet_example_json_parses_cleanly() {
+    let raw = include_str!("../../../fleet.example.json");
+    let cfg = FleetConfig::from_json_str(raw).expect("fleet.example.json should parse");
+    assert_eq!(cfg.backends.len(), 4);
+    assert_eq!(cfg.default_prefix_mode, Some(PrefixMode::Strict));
+    assert_eq!(cfg.risk_profiles.len(), 2);
+}

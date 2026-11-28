@@ -64,22 +64,26 @@ pub async fn append_event(
         }
     }
 
-    let (event_id, qdrant_indexed) =
-        match db::append_event_from_request(&state.pool, &state.embedder, &state.qdrant_url, &req)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(serde_json::json!({
-                        "error": "failed_to_append_event",
-                        "detail": e.to_string()
-                    })),
-                )
-                    .into_response();
-            }
-        };
+    let (event_id, qdrant_indexed) = match db::append_event_from_request(
+        &state.pool,
+        state.embedder.as_deref(),
+        state.qdrant_url.as_deref(),
+        &req,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": "failed_to_append_event",
+                    "detail": e.to_string()
+                })),
+            )
+                .into_response();
+        }
+    };
     spawn_feature_extraction(&state, &req.repo, &req.session_id, req.trajectory_id);
 
     // Detect and record errors from the event.

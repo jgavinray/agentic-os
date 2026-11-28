@@ -28,6 +28,7 @@ pub(crate) async fn prepare_litellm_attempt(
     context_pack_hash: Option<String>,
     baseline_arm: Option<String>,
     reasoning_selection: LocalReasoningSelection,
+    vllm_metrics_url: Option<&str>,
 ) -> PreparedLiteLlmAttempt {
     let cache_policy = crate::litellm::exact_cache_decision(endpoint, req, false);
     let mut attempt = crate::litellm::new_attempt(
@@ -46,9 +47,12 @@ pub(crate) async fn prepare_litellm_attempt(
     );
     add_local_reasoning_metadata(&mut attempt, reasoning_selection);
     capture.attempt_id = Some(attempt.attempt_id);
-    crate::litellm::add_agentic_os_metadata(req, &attempt);
+    if vllm_metrics_url.is_none() && state.fleet.is_empty() {
+        crate::litellm::add_agentic_os_metadata(req, &attempt);
+    }
     capture.forwarded_request_body = Some(crate::client_capture::to_json_bytes(req));
-    let vllm_cache_before = crate::vllm_metrics::cache_snapshot(state).await;
+    let vllm_cache_before =
+        crate::vllm_metrics::cache_snapshot_for_url(state, vllm_metrics_url).await;
     let finalizer = crate::litellm::LiteLlmCallFinalizer::begin(state.pool.clone(), attempt).await;
 
     PreparedLiteLlmAttempt {

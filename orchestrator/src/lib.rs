@@ -18,6 +18,7 @@ pub mod embedder;
 pub mod event_capture;
 pub mod execution_feedback;
 pub mod feature_extraction;
+pub mod fleet;
 pub mod handlers;
 pub mod harness_feedback;
 pub mod hybrid;
