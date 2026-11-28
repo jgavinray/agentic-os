@@ -77,6 +77,8 @@ pub struct LiveStatusHub {
     tx: broadcast::Sender<LiveEvent>,
     active: Arc<RwLock<HashMap<Uuid, ActiveRequestEntry>>>,
     recent: Arc<RwLock<VecDeque<LiveEvent>>>,
+    /// Learned cold-prefill speed per backend (tokens/sec), used for progress/ETA estimates.
+    prefill_rates: Arc<RwLock<HashMap<String, f64>>>,
 }
 
 impl Default for LiveStatusHub {
@@ -92,7 +94,51 @@ impl LiveStatusHub {
             tx,
             active: Arc::new(RwLock::new(HashMap::new())),
             recent: Arc::new(RwLock::new(VecDeque::with_capacity(RECENT_CAPACITY))),
+            prefill_rates: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Seed a backend's prefill speed from config if nothing has been learned yet.
+    pub fn seed_prefill_rate(&self, backend_id: &str, tokens_per_sec: f64) {
+        if tokens_per_sec <= 0.0 {
+            return;
+        }
+        if let Ok(mut rates) = self.prefill_rates.write() {
+            rates
+                .entry(backend_id.to_string())
+                .or_insert(tokens_per_sec);
+        }
+    }
+
+    /// Learn cold-prefill speed from a completed time-to-first-token. Small prompts and
+    /// fast first tokens (likely prefix-cache hits) are ignored so they cannot inflate the rate.
+    fn learn_prefill_rate(&self, backend_id: &str, prompt_tokens: usize, ttft_ms: u64) {
+        if prompt_tokens < 20_000 || ttft_ms < 5_000 {
+            return;
+        }
+        let sample = prompt_tokens as f64 / (ttft_ms as f64 / 1000.0);
+        if let Ok(mut rates) = self.prefill_rates.write() {
+            match rates.get_mut(backend_id) {
+                Some(current) => {
+                    if sample <= *current * 3.0 {
+                        *current = *current * 0.7 + sample * 0.3;
+                    }
+                }
+                None => {
+                    rates.insert(backend_id.to_string(), sample);
+                }
+            }
+        }
+    }
+
+    pub fn prefill_rate_for_request(&self, request_id: Uuid) -> Option<f64> {
+        let backend_id = self
+            .active
+            .read()
+            .ok()?
+            .get(&request_id)
+            .and_then(|e| e.backend_id.clone())?;
+        self.prefill_rates.read().ok()?.get(&backend_id).copied()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
@@ -206,6 +252,11 @@ impl LiveStatusHub {
             entry.first_token_at = Some(now);
             entry.phase = "streaming".to_string();
             let ttft_ms = now.duration_since(entry.started_at).as_millis() as u64;
+            if let (Some(bid), Some(tokens)) =
+                (entry.backend_id.as_deref(), entry.estimated_prompt_tokens)
+            {
+                self.learn_prefill_rate(bid, tokens, ttft_ms);
+            }
             LiveEvent {
                 timestamp: Utc::now(),
                 kind: "first_token".to_string(),
@@ -325,6 +376,10 @@ impl ActiveRequestGuard {
         self.hub.mark_first_token(self.request_id);
     }
 
+    pub fn prefill_rate(&self) -> Option<f64> {
+        self.hub.prefill_rate_for_request(self.request_id)
+    }
+
     pub fn complete(mut self, detail: Option<String>) {
         self.complete_ref(detail);
     }
@@ -406,13 +461,34 @@ impl StreamFeedbackMeta {
         )
     }
 
-    pub fn prefill_progress_line(&self, elapsed_secs: u64) -> String {
+    /// Progress line for long prefills. Backends expose no live prefill counter, so when a
+    /// prefill speed is known (learned or seeded) this adds an *estimated* percent and ETA.
+    pub fn prefill_progress_line(
+        &self,
+        elapsed_secs: u64,
+        rate_tok_per_sec: Option<f64>,
+    ) -> String {
         let tok_part = self
             .estimated_prompt_tokens
             .map(|t| format!(", ~{t} tok"))
             .unwrap_or_default();
+        let est_part = match (self.estimated_prompt_tokens, rate_tok_per_sec) {
+            (Some(tokens), Some(rate)) if rate > 0.0 && tokens > 0 => {
+                let expected_secs = tokens as f64 / rate;
+                if (elapsed_secs as f64) < expected_secs {
+                    let pct = ((elapsed_secs as f64 / expected_secs) * 100.0)
+                        .floor()
+                        .min(99.0);
+                    let left = (expected_secs - elapsed_secs as f64).ceil();
+                    format!(", est ~{pct:.0}%, ~{left:.0}s left")
+                } else {
+                    ", est >100% (slower than usual, still prefilling)".to_string()
+                }
+            }
+            _ => String::new(),
+        };
         format!(
-            "{AGENTIC_STATUS_PREFIX} prefilling on {} ({elapsed_secs}s elapsed{tok_part})...\n",
+            "{AGENTIC_STATUS_PREFIX} prefilling on {} ({elapsed_secs}s elapsed{tok_part}{est_part})...\n",
             self.backend_id
         )
     }
@@ -1202,6 +1278,49 @@ mod tests {
     }
 
     #[test]
+    fn prefill_progress_line_adds_estimated_percent_and_eta_when_rate_known() {
+        let meta = StreamFeedbackMeta {
+            backend_id: "tensorfold-glm205".to_string(),
+            estimated_prompt_tokens: Some(240_000),
+            ..Default::default()
+        };
+        // 240K tok at 2400 tok/s = 100s expected; at 40s => 40%, 60s left.
+        let line = meta.prefill_progress_line(40, Some(2400.0));
+        assert!(
+            line.contains("40s elapsed, ~240000 tok, est ~40%, ~60s left"),
+            "{line}"
+        );
+        // Past the expected time we say so instead of showing 100%+.
+        let slow = meta.prefill_progress_line(130, Some(2400.0));
+        assert!(slow.contains("slower than usual"), "{slow}");
+        // No rate known => no estimate.
+        let none = meta.prefill_progress_line(40, None);
+        assert!(!none.contains("est"), "{none}");
+    }
+
+    #[test]
+    fn hub_learns_prefill_rate_only_from_large_slow_cold_prefills() {
+        let hub = LiveStatusHub::new();
+        hub.seed_prefill_rate("b", 2400.0);
+        // Cache-hit-like sample (fast TTFT) must not change the rate.
+        hub.learn_prefill_rate("b", 300_000, 2_000);
+        assert_eq!(
+            hub.prefill_rates.read().unwrap().get("b").copied(),
+            Some(2400.0)
+        );
+        // Small prompt ignored.
+        hub.learn_prefill_rate("b", 5_000, 10_000);
+        assert_eq!(
+            hub.prefill_rates.read().unwrap().get("b").copied(),
+            Some(2400.0)
+        );
+        // Real cold sample (300K in 125s = 2400 tok/s) keeps rate near 2400.
+        hub.learn_prefill_rate("b", 300_000, 125_000);
+        let r = hub.prefill_rates.read().unwrap().get("b").copied().unwrap();
+        assert!((r - 2400.0).abs() < 1.0, "{r}");
+    }
+
+    #[test]
     fn anthropic_rewriter_emits_prefill_progress_until_first_upstream_block() {
         let meta = StreamFeedbackMeta {
             backend_id: "tensorfold-glm205".to_string(),
@@ -1218,7 +1337,7 @@ mod tests {
         let _ = rw.emit_preamble(&meta);
 
         let progress = rw
-            .emit_progress(&meta.prefill_progress_line(20))
+            .emit_progress(&meta.prefill_progress_line(20, None))
             .expect("progress frame while prefilling");
         let text = String::from_utf8(progress.to_vec()).unwrap();
         assert!(text.contains(
