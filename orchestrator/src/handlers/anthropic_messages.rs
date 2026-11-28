@@ -123,13 +123,15 @@ pub async fn messages(
         &user_content,
         state.capture_pool.is_some(),
     );
-    let (active_trajectory_id, trajectory_signals) =
+    let (active_trajectory_id, mut trajectory_signals) =
         crate::db::recent_trajectory_signals(&state.pool, session_id.as_deref(), None)
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(repo = %repo, "failed to load trajectory escalation signals: {e}");
                 (None, crate::fleet::TrajectorySignals::default())
             });
+    let msg_loop = crate::loop_guard::detect_message_history_loop(&payload, true);
+    trajectory_signals.merge_message_loop(&msg_loop);
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
     let sticky_key =
         crate::proxy_support::conversation_sticky_key(&payload).or(active_trajectory_id);

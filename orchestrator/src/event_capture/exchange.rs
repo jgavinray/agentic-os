@@ -14,6 +14,30 @@ pub(crate) async fn persist_exchange_with_correlation(
     correlation_id: Option<uuid::Uuid>,
     request_metadata: Option<Value>,
 ) -> Option<uuid::Uuid> {
+    persist_exchange_with_metadata(
+        state,
+        session_id,
+        repo,
+        user_content,
+        assistant_content,
+        correlation_id,
+        request_metadata,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_exchange_with_metadata(
+    state: &AppState,
+    session_id: &str,
+    repo: &str,
+    user_content: &str,
+    assistant_content: &str,
+    correlation_id: Option<uuid::Uuid>,
+    request_metadata: Option<Value>,
+    assistant_metadata: Option<Value>,
+) -> Option<uuid::Uuid> {
     let make_req = |event_type: &str,
                     actor: &str,
                     content: &str,
@@ -70,7 +94,7 @@ pub(crate) async fn persist_exchange_with_correlation(
         let metadata = if event_type == "user_message" {
             request_metadata.clone()
         } else {
-            None
+            assistant_metadata.clone()
         };
         let req = make_req(event_type, actor, content, parent_event_id, metadata);
         for attempt in 0u32..3 {

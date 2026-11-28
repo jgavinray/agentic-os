@@ -1,18 +1,64 @@
 use crate::db;
 use crate::event_capture::{
-    capture_tool_results_background, persist_exchange_with_correlation,
-    persist_model_response_event,
+    capture_tool_results_background, persist_exchange_with_metadata, persist_model_response_event,
 };
 use crate::execution_feedback::CapturedToolResult;
 pub(crate) use crate::handlers_stream_persistence_types::{
     StreamCompletionPersistence, StreamResponseFormat,
 };
+use crate::loop_guard::StreamLoopAnomaly;
 use crate::sse::{
     extract_assistant_from_anthropic_sse, extract_assistant_from_sse,
     extract_token_usage_from_anthropic_sse, extract_token_usage_from_sse,
     optional_token_usage_from_sse,
 };
+use crate::state::{AppState, AppendEventRequest};
 use crate::telemetry;
+
+pub(crate) async fn persist_stream_loop_event(
+    state: &AppState,
+    session_id: Option<&str>,
+    repo: &str,
+    trajectory: Option<crate::trajectory::TrajectoryContext>,
+    request_event_id: Option<uuid::Uuid>,
+    correlation_id: Option<uuid::Uuid>,
+    anomaly: &StreamLoopAnomaly,
+) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let summary: String = format!("{}: {} ({})", anomaly.kind, anomaly.reason, anomaly.detail)
+        .chars()
+        .take(500)
+        .collect();
+    let req = AppendEventRequest {
+        session_id: session_id.to_string(),
+        repo: repo.to_string(),
+        actor: Some("orchestrator".to_string()),
+        event_type: "stream_loop_detected".to_string(),
+        summary,
+        evidence: None,
+        metadata: serde_json::to_value(anomaly).ok(),
+        correlation_id: trajectory.map(|t| t.trajectory_id).or(correlation_id),
+        parent_event_id: request_event_id,
+        trajectory_id: trajectory.map(|t| t.trajectory_id),
+        attempt_index: trajectory.map(|t| t.attempt_index),
+        event_role: None,
+        task: None,
+        error_type: Some(anomaly.kind.clone()),
+        error_description: Some(anomaly.detail.clone()),
+    };
+    if let Err(e) = db::append_event_from_request(
+        &state.pool,
+        state.embedder.as_deref(),
+        state.qdrant_url.as_deref(),
+        &req,
+    )
+    .await
+    {
+        tracing::warn!(repo, "failed to persist stream_loop_detected event: {e}");
+    }
+}
 
 pub(crate) async fn persist_stream_completion(completion: StreamCompletionPersistence) {
     let mut capture = completion.capture.clone();
@@ -78,7 +124,7 @@ async fn persist_stream_trajectory_response(
     tool_results: Vec<CapturedToolResult>,
 ) {
     let (input_tokens, output_tokens) = optional_token_usage_from_sse(raw);
-    let metadata = crate::trajectory::model_response_metadata(
+    let mut metadata = crate::trajectory::model_response_metadata(
         &completion.state.default_model,
         "litellm",
         input_tokens,
@@ -89,6 +135,13 @@ async fn persist_stream_trajectory_response(
         completion.context_pack_id,
         Some(trajectory),
     );
+    if let Some(ref anomaly) = completion.loop_anomaly {
+        if let Some(obj) = metadata.as_object_mut() {
+            if let Ok(val) = serde_json::to_value(anomaly) {
+                obj.insert("stream_loop_anomaly".to_string(), val);
+            }
+        }
+    }
     let assistant_event_id = persist_model_response_event(
         &completion.state,
         session_id,
@@ -129,7 +182,12 @@ async fn persist_stream_exchange(
                 StreamResponseFormat::ChatCompletions => completion.request_metadata.clone(),
                 StreamResponseFormat::AnthropicMessages => None,
             };
-            let assistant_event_id = persist_exchange_with_correlation(
+            let assistant_metadata = completion.loop_anomaly.as_ref().and_then(|anomaly| {
+                serde_json::to_value(anomaly)
+                    .ok()
+                    .map(|val| serde_json::json!({ "stream_loop_anomaly": val }))
+            });
+            let assistant_event_id = persist_exchange_with_metadata(
                 &completion.state,
                 &sid,
                 &completion.repo,
@@ -137,6 +195,7 @@ async fn persist_stream_exchange(
                 assistant_content,
                 completion.correlation_id,
                 request_metadata,
+                assistant_metadata,
             )
             .await;
             if let Some(correlation_id) = completion.correlation_id {

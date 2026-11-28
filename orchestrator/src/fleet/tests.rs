@@ -27,6 +27,10 @@ fn sample_soe_fleet() -> FleetConfig {
                 min_temperature: None,
                 default_top_k: None,
                 max_top_k: None,
+                default_top_p: None,
+                default_presence_penalty: None,
+                max_output_tokens: None,
+                high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
                 supports_anthropic_messages: true,
                 enabled: true,
@@ -50,6 +54,10 @@ fn sample_soe_fleet() -> FleetConfig {
                 min_temperature: Some(0.6),
                 default_top_k: None,
                 max_top_k: None,
+                default_top_p: None,
+                default_presence_penalty: None,
+                max_output_tokens: None,
+                high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
                 supports_anthropic_messages: true,
                 enabled: true,
@@ -73,6 +81,10 @@ fn sample_soe_fleet() -> FleetConfig {
                 min_temperature: Some(0.6),
                 default_top_k: None,
                 max_top_k: None,
+                default_top_p: None,
+                default_presence_penalty: None,
+                max_output_tokens: None,
+                high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
                 supports_anthropic_messages: true,
                 enabled: true,
@@ -96,6 +108,10 @@ fn sample_soe_fleet() -> FleetConfig {
                 min_temperature: Some(0.6),
                 default_top_k: None,
                 max_top_k: None,
+                default_top_p: None,
+                default_presence_penalty: None,
+                max_output_tokens: None,
+                high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
                 supports_anthropic_messages: true,
                 enabled: true,
@@ -219,6 +235,7 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
         consecutive_validation_failures: 2,
         policy_denials: 0,
         last_failure_signature: Some("cargo_test_fail".to_string()),
+        ..Default::default()
     };
     let second = router
         .resolve(&RouteRequest {
@@ -245,6 +262,7 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
         consecutive_validation_failures: 3,
         policy_denials: 0,
         last_failure_signature: Some("cargo_test_fail".to_string()),
+        ..Default::default()
     };
     let third = router
         .resolve(&RouteRequest {
@@ -724,6 +742,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         consecutive_validation_failures: 3,
         policy_denials: 0,
         last_failure_signature: Some("cargo_test_fail".to_string()),
+        ..Default::default()
     };
     let escalated = router
         .resolve_with_load(
@@ -745,4 +764,174 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         .unwrap();
     assert_eq!(escalated.backend.id, "tensorfold-glm53");
     assert!(escalated.escalation.break_sticky_affinity);
+}
+
+#[test]
+fn dsv41_adapter_injects_anti_loop_sampling_and_clamps_output_tokens() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let dsv41 = &cfg.backends[1];
+
+    let mut openai_req = json!({
+        "model": "dsv41",
+        "max_tokens": 32768,
+        "max_completion_tokens": 32768,
+        "messages": [{"role": "user", "content": "patch"}]
+    });
+    apply_model_adapter(
+        &mut openai_req,
+        dsv41,
+        ReasoningEffort::High,
+        false,
+        PrefixMode::Strict,
+    );
+    assert_eq!(openai_req["temperature"], 0.7);
+    assert_eq!(openai_req["top_p"], 0.95);
+    assert_eq!(openai_req["presence_penalty"], 0.15);
+    assert_eq!(openai_req["top_k"], 40);
+    assert_eq!(openai_req["max_tokens"], 16384);
+    assert_eq!(openai_req["max_completion_tokens"], 16384);
+
+    // Anthropic endpoint clamps max_tokens but never injects OpenAI-only presence_penalty.
+    let mut anthropic_req = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 32768,
+        "messages": [{"role": "user", "content": "patch"}]
+    });
+    apply_model_adapter(
+        &mut anthropic_req,
+        dsv41,
+        ReasoningEffort::Medium,
+        true,
+        PrefixMode::Strict,
+    );
+    assert_eq!(anthropic_req["max_tokens"], 16384);
+    assert!(anthropic_req.get("presence_penalty").is_none());
+}
+
+#[test]
+fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    // ~171k estimated tokens (> 150k threshold, below dsv41 75% guard).
+    let huge_text = "word ".repeat(120_000);
+    let payload = json!({"messages": [{"role": "user", "content": huge_text}]});
+
+    let unescalated = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "debug memory bug",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::High,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(unescalated.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(unescalated.effort, ReasoningEffort::Medium);
+
+    // Risk profile escalation preserves `High` effort.
+    let risk_escalated = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "debug nccl roce spinlock",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::High,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(risk_escalated.effort, ReasoningEffort::High);
+}
+
+#[test]
+fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "continue"}]});
+    let tid = Uuid::new_v4();
+    router.pin_sticky(tid, "tensorfold-dsv41-halo1");
+
+    // 1. Degenerate stream loop on OpenAI escalates off dsv41 to Heavy (tensorfold-glm53) with Medium effort.
+    let loop_sig = TrajectorySignals {
+        degenerate_loops: 1,
+        last_failure_signature: Some("degenerate_loop:reasoning_block_repeat".to_string()),
+        ..Default::default()
+    };
+    let openai_esc = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content: "continue",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::High,
+            signals: &loop_sig,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(openai_esc.backend.id, "tensorfold-glm53");
+    assert_eq!(openai_esc.effort, ReasoningEffort::Medium);
+    assert!(openai_esc.escalation.break_sticky_affinity);
+
+    // 2. Degenerate stream loop on Anthropic cannot route to OpenAI-only glm53 -> falls back cleanly
+    //    to Anthropic-capable tensorfold-glm205 instead of staying stuck on dsv41!
+    let tid_anth = Uuid::new_v4();
+    router.pin_sticky(tid_anth, "tensorfold-dsv41-halo1");
+    let anth_esc = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid_anth),
+            user_content: "continue",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::High,
+            signals: &loop_sig,
+            payload: &payload,
+            is_anthropic_endpoint: true,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(anth_esc.backend.id, "tensorfold-glm205");
+    assert!(anth_esc.escalation.break_sticky_affinity);
+
+    // 3. Repeated tool calls (>=3) break sticky affinity off dsv41 to Heavy (OpenAI).
+    let tid_tc = Uuid::new_v4();
+    router.pin_sticky(tid_tc, "tensorfold-dsv41-halo1");
+    let tc_sig = TrajectorySignals {
+        repeated_tool_calls: 3,
+        last_failure_signature: Some("repeated_tool_call:bash".to_string()),
+        ..Default::default()
+    };
+    let tc_esc = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid_tc),
+            user_content: "continue",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &tc_sig,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(tc_esc.backend.id, "tensorfold-glm53");
+    assert_eq!(tc_esc.effort, ReasoningEffort::High);
+    assert!(tc_esc.escalation.break_sticky_affinity);
 }

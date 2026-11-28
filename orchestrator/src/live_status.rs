@@ -407,6 +407,13 @@ impl ActiveRequestGuard {
     }
 
     pub fn fail(mut self, detail: Option<String>) {
+        self.fail_ref(detail);
+    }
+
+    pub fn fail_ref(&mut self, detail: Option<String>) {
+        if self.finished {
+            return;
+        }
         self.finished = true;
         self.hub.finish_request(self.request_id, "failed", detail);
     }
@@ -539,6 +546,39 @@ pub fn format_openai_reasoning_status_chunk(model: &str, text: &str) -> Bytes {
         }]
     });
     Bytes::from(format!("data: {payload}\n\n"))
+}
+
+/// Emit OpenAI SSE chunks closing out a stream after a mid-stream loop abort
+/// with a visible `[agentic-os]` explanation in `delta.content`.
+pub fn format_openai_loop_abort_chunks(model: &str, notice: &str) -> Bytes {
+    let created = Utc::now().timestamp();
+    let content_chunk = json!({
+        "id": "chatcmpl-agentic-loop-abort",
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "content": notice
+            },
+            "finish_reason": null
+        }]
+    });
+    let stop_chunk = json!({
+        "id": "chatcmpl-agentic-loop-abort",
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }]
+    });
+    Bytes::from(format!(
+        "data: {content_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n"
+    ))
 }
 
 /// Returns true only when an OpenAI SSE chunk carries an actual generated token
@@ -735,6 +775,8 @@ pub struct AnthropicStreamRewriter {
     preamble_block_open: bool,
     saw_first_upstream_block: bool,
     index_offset: u64,
+    open_block_index: Option<u64>,
+    next_block_index: u64,
 }
 
 impl Default for AnthropicStreamRewriter {
@@ -750,6 +792,8 @@ impl AnthropicStreamRewriter {
             preamble_block_open: false,
             saw_first_upstream_block: false,
             index_offset: 0,
+            open_block_index: None,
+            next_block_index: 0,
         }
     }
 
@@ -757,6 +801,8 @@ impl AnthropicStreamRewriter {
     /// + `content_block_delta(thinking_delta, 0)` frames immediately on stream open.
     pub fn emit_preamble(&mut self, meta: &StreamFeedbackMeta) -> Bytes {
         self.preamble_block_open = true;
+        self.open_block_index = Some(0);
+        self.next_block_index = 1;
         let msg_id = format!("msg_agentic_{}", Uuid::new_v4().simple());
         let input_tokens = meta.estimated_prompt_tokens.unwrap_or(0);
         let msg_start = json!({
@@ -846,11 +892,33 @@ impl AnthropicStreamRewriter {
         }
         if self.preamble_block_open {
             self.preamble_block_open = false;
+            self.open_block_index = None;
             out.push(Bytes::from(
                 "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
             ));
         }
         out
+    }
+
+    /// Close any open block, emit a visible `text` block carrying `notice`,
+    /// and cleanly terminate the Anthropic SSE stream after a mid-stream loop abort.
+    pub fn emit_loop_abort(&mut self, notice: &str) -> Vec<Bytes> {
+        let mut out = String::new();
+        if self.preamble_block_open {
+            self.preamble_block_open = false;
+            self.open_block_index = None;
+            out.push_str(
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            );
+        } else if let Some(idx) = self.open_block_index.take() {
+            let stop = json!({"type": "content_block_stop", "index": idx});
+            out.push_str(&format!("event: content_block_stop\ndata: {stop}\n\n"));
+        }
+
+        let text_idx = self.next_block_index;
+        self.next_block_index = self.next_block_index.saturating_add(1);
+        out.push_str(&format_anthropic_abort_text_and_stop(text_idx, notice));
+        vec![Bytes::from(out)]
     }
 
     fn rewrite_frame(&mut self, frame: &str) -> Option<String> {
@@ -920,6 +988,7 @@ impl AnthropicStreamRewriter {
                         // Upstream starts with text/tool_use: close our thinking block 0 first
                         // and shift all upstream content block indices by +1.
                         self.preamble_block_open = false;
+                        self.open_block_index = None;
                         self.index_offset = 1;
                         prefix.push_str(
                             "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
@@ -930,6 +999,10 @@ impl AnthropicStreamRewriter {
                     if let Some(idx) = val.get("index").and_then(Value::as_u64) {
                         val["index"] = json!(idx + self.index_offset);
                     }
+                }
+                if let Some(effective_idx) = val.get("index").and_then(Value::as_u64) {
+                    self.open_block_index = Some(effective_idx);
+                    self.next_block_index = self.next_block_index.max(effective_idx + 1);
                 }
                 Some(format!(
                     "{prefix}event: content_block_start\ndata: {val}\n\n"
@@ -948,9 +1021,14 @@ impl AnthropicStreamRewriter {
                     if self.index_offset == 0 && idx == 0 {
                         self.preamble_block_open = false;
                     }
+                    let effective_idx = idx + self.index_offset;
                     if self.index_offset > 0 {
-                        val["index"] = json!(idx + self.index_offset);
+                        val["index"] = json!(effective_idx);
                     }
+                    if self.open_block_index == Some(effective_idx) {
+                        self.open_block_index = None;
+                    }
+                    self.next_block_index = self.next_block_index.max(effective_idx + 1);
                 }
                 Some(format!("event: content_block_stop\ndata: {val}\n\n"))
             }
@@ -958,6 +1036,7 @@ impl AnthropicStreamRewriter {
                 let mut prefix = String::new();
                 if self.preamble_block_open {
                     self.preamble_block_open = false;
+                    self.open_block_index = None;
                     prefix.push_str(
                         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
                     );
@@ -974,6 +1053,34 @@ impl AnthropicStreamRewriter {
             }
         }
     }
+}
+
+fn format_anthropic_abort_text_and_stop(text_idx: u64, notice: &str) -> String {
+    let block_start = json!({
+        "type": "content_block_start",
+        "index": text_idx,
+        "content_block": {"type": "text", "text": ""}
+    });
+    let block_delta = json!({
+        "type": "content_block_delta",
+        "index": text_idx,
+        "delta": {"type": "text_delta", "text": notice}
+    });
+    let block_stop = json!({"type": "content_block_stop", "index": text_idx});
+    let msg_delta = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+        "usage": {"output_tokens": 0}
+    });
+    format!(
+        "event: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {block_delta}\n\nevent: content_block_stop\ndata: {block_stop}\n\nevent: message_delta\ndata: {msg_delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// Emit standalone Anthropic SSE text + stop frames after a mid-stream loop abort
+/// when `AnthropicStreamRewriter` is disabled.
+pub fn format_anthropic_loop_abort_frames(notice: &str) -> Vec<Bytes> {
+    vec![Bytes::from(format_anthropic_abort_text_and_stop(0, notice))]
 }
 
 fn find_sse_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
@@ -1004,13 +1111,20 @@ pub fn format_escalation_note(
     reason: &str,
     last_failure: Option<&str>,
 ) -> String {
-    match last_failure {
+    let base = match last_failure {
         Some(sig) if !sig.is_empty() => format!(
             "{AGENTIC_STATUS_PREFIX} control-plane escalated: backend={backend_id} role={role} effort={effort} reason={reason} last_failure={sig}"
         ),
         _ => format!(
             "{AGENTIC_STATUS_PREFIX} control-plane escalated: backend={backend_id} role={role} effort={effort} reason={reason}"
         ),
+    };
+    if reason.contains("degenerate_loop") || reason.contains("repeated_tool_call") {
+        format!(
+            "{base}\n{AGENTIC_STATUS_PREFIX} The previous attempt looped; take a fresh, concise approach and do not repeat earlier reasoning or identical tool calls."
+        )
+    } else {
+        base
     }
 }
 

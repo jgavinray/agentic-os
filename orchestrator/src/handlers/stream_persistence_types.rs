@@ -25,4 +25,5 @@ pub(crate) struct StreamCompletionPersistence {
     pub(crate) request_event_id: Option<uuid::Uuid>,
     pub(crate) context_pack_id: Option<uuid::Uuid>,
     pub(crate) started: Instant,
+    pub(crate) loop_anomaly: Option<crate::loop_guard::StreamLoopAnomaly>,
 }

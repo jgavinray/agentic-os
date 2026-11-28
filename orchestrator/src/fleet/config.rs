@@ -255,6 +255,18 @@ pub struct BackendConfig {
     /// Optional upper bound for `top_k` clamping (e.g. 56 for TensorFold's sampler).
     #[serde(default)]
     pub max_top_k: Option<u32>,
+    /// Optional default `top_p` applied on OpenAI `/v1/chat/completions` when sampling with temperature > 0.
+    #[serde(default)]
+    pub default_top_p: Option<f64>,
+    /// Optional default `presence_penalty` applied on OpenAI `/v1/chat/completions` when sampling with temperature > 0.
+    #[serde(default)]
+    pub default_presence_penalty: Option<f64>,
+    /// Optional upper bound on `max_tokens` / `max_completion_tokens` for this backend.
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    /// Prompt token threshold above which unescalated reasoning effort is capped to `medium`.
+    #[serde(default)]
+    pub high_context_effort_threshold_tokens: Option<usize>,
     /// Observed cold prefill speed (tokens/sec) used to seed live prefill progress/ETA
     /// estimates before the control plane has learned a rate from real traffic.
     #[serde(default)]

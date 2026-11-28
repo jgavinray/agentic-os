@@ -280,8 +280,40 @@ impl FleetRouter {
             break;
         }
 
-        // Relax Anthropic-native / tier-floor filters if no strict candidate matched, or fall back to any healthy backend.
+        // Relax tier-floor filter first while preserving endpoint compatibility and preferring
+        // backends other than `previous_sticky`, then fall back to endpoint-relaxed or any healthy backend.
         let chosen = chosen
+            .or_else(|| {
+                for require_non_prev in [true, false] {
+                    for role in escalation.role.fallback_order() {
+                        let candidates: Vec<&BackendConfig> = enabled
+                            .iter()
+                            .copied()
+                            .filter(|backend| {
+                                backend.roles.contains(role)
+                                    && self.is_healthy(&backend.id)
+                                    && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
+                                    && backend_fits_prompt(backend, estimated_tokens)
+                                    && (!require_non_prev
+                                        || previous_sticky
+                                            .as_ref()
+                                            .is_none_or(|prev| &backend.id != prev))
+                            })
+                            .collect();
+                        if candidates.is_empty() {
+                            continue;
+                        }
+                        if let Some(best) = candidates
+                            .iter()
+                            .copied()
+                            .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
+                        {
+                            return Some(best);
+                        }
+                    }
+                }
+                None
+            })
             .or_else(|| {
                 for role in escalation.role.fallback_order() {
                     let candidates: Vec<&BackendConfig> = enabled
@@ -402,7 +434,23 @@ impl FleetRouter {
 
         let prefix_mode = selected.effective_prefix_mode(self.global_prefix_mode);
         let role = escalation.role;
-        let effort = escalation.effort;
+        let mut effort = escalation.effort;
+        if let Some(threshold) = selected.high_context_effort_threshold_tokens {
+            if estimated_tokens >= threshold
+                && !escalation.escalated
+                && escalation.matched_risk_profiles.is_empty()
+                && effort > ReasoningEffort::Medium
+            {
+                tracing::info!(
+                    backend_id = %selected.id,
+                    estimated_tokens,
+                    threshold,
+                    original_effort = effort.as_str(),
+                    "throttling unescalated high-context reasoning effort to medium"
+                );
+                effort = ReasoningEffort::Medium;
+            }
+        }
 
         Ok(Some(ResolvedTarget {
             backend: selected.clone(),

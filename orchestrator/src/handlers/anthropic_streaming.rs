@@ -5,15 +5,17 @@ use serde_json::Value;
 
 use crate::handlers_anthropic_upstream::dispatch_anthropic_streaming_with_retry;
 use crate::handlers_stream_persistence::{
-    persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
+    persist_stream_completion, persist_stream_loop_event, StreamCompletionPersistence,
+    StreamResponseFormat,
 };
 use crate::live_status::{
     anthropic_sse_chunk_has_model_token, anthropic_sse_chunk_is_done,
-    format_anthropic_ping_heartbeat, ActiveRequestGuard, AnthropicStreamRewriter,
-    StreamFeedbackMeta,
+    format_anthropic_loop_abort_frames, format_anthropic_ping_heartbeat, ActiveRequestGuard,
+    AnthropicStreamRewriter, StreamFeedbackMeta, AGENTIC_STATUS_PREFIX,
 };
+use crate::loop_guard::{StreamLoopAnomaly, StreamLoopWatchdog};
 use crate::proxy_support::UpstreamEndpoint;
-use crate::sse::extract_token_usage_from_anthropic_sse;
+use crate::sse::{extract_token_usage_from_anthropic_sse, optional_stop_reason_from_sse};
 use crate::state::AppState;
 use crate::telemetry;
 
@@ -37,7 +39,7 @@ pub(crate) async fn handle_streaming_anthropic(
     vllm_cache_before: Option<(String, crate::vllm_metrics::VllmCacheSnapshot)>,
     capture: crate::client_capture::RawHttpCapture,
     feedback_meta: StreamFeedbackMeta,
-    live_guard: ActiveRequestGuard,
+    mut live_guard: ActiveRequestGuard,
 ) -> Response {
     let started = finalizer.attempt_mut().started_at;
     let dispatch = match dispatch_anthropic_streaming_with_retry(
@@ -65,7 +67,8 @@ pub(crate) async fn handle_streaming_anthropic(
     let finalizer = dispatch.finalizer;
 
     let bytes_stream = upstream.bytes_stream();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let (done_tx, done_rx) =
+        tokio::sync::oneshot::channel::<(Vec<u8>, Option<StreamLoopAnomaly>)>();
     let accumulated = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let acc_clone = accumulated.clone();
     let mut stream_finalizer = finalizer;
@@ -75,15 +78,20 @@ pub(crate) async fn handle_streaming_anthropic(
     let cache_namespace = namespace.clone();
     let cache_repo = repo.clone();
     let cache_task = task.clone();
+    let stream_trajectory = trajectory;
+    let stream_request_event_id = request_event_id;
+    let stream_correlation_id = correlation_id;
     let heartbeat_interval_ms = state.stream_heartbeat_interval_ms;
     let stream_meta = feedback_meta.clone();
 
     let tapped = async_stream::stream! {
         tokio::pin!(bytes_stream);
         let mut stream_metrics = telemetry::StreamTracker::new("messages", started);
+        let mut watchdog = StreamLoopWatchdog::new();
         let mut tx_opt = Some(done_tx);
         let mut first_seen = false;
         let mut first_token_at = None;
+        let mut finalized = false;
         let mut last_visible_progress_at = std::time::Instant::now();
         let visible_progress_interval = std::time::Duration::from_secs(10);
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
@@ -120,6 +128,69 @@ pub(crate) async fn handle_streaming_anthropic(
                             let saw_done = anthropic_sse_chunk_is_done(&b);
                             // Preserve raw upstream bytes for usage/persistence accounting.
                             if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
+                            if let Some(detection) = watchdog.ingest_anthropic_sse_chunk(&b) {
+                                finalized = true;
+                                let anomaly = StreamLoopAnomaly {
+                                    kind: "degenerate_loop".to_string(),
+                                    backend_id: stream_meta.backend_id.clone(),
+                                    model: stream_meta.model.clone(),
+                                    reason: detection.reason.clone(),
+                                    signature: detection.signature.clone(),
+                                    detail: detection.detail.clone(),
+                                    reasoning_chars: watchdog.reasoning_chars(),
+                                    content_chars: watchdog.content_chars(),
+                                };
+                                tracing::warn!(
+                                    backend_id = %anomaly.backend_id,
+                                    model = %anomaly.model,
+                                    reason = %anomaly.reason,
+                                    signature = %anomaly.signature,
+                                    detail = %anomaly.detail,
+                                    "aborting Anthropic stream on degenerate repetition loop"
+                                );
+                                persist_stream_loop_event(
+                                    &cache_state,
+                                    cache_session_id.as_deref(),
+                                    &cache_repo,
+                                    stream_trajectory,
+                                    stream_request_event_id,
+                                    stream_correlation_id,
+                                    &anomaly,
+                                )
+                                .await;
+                                stream_metrics.fail("degenerate_loop");
+                                let data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
+                                let raw = String::from_utf8_lossy(&data);
+                                let counters = crate::litellm::provider_counters_from_sse(&raw);
+                                let mut abort_finalizer = stream_finalizer.clone();
+                                abort_finalizer.attempt_mut().first_token_at = first_token_at;
+                                abort_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
+                                abort_finalizer
+                                    .finalize(
+                                        crate::litellm::TerminalStatus::Cancelled,
+                                        Some("degenerate_loop"),
+                                        Some(&anomaly.detail),
+                                        counters,
+                                    )
+                                    .await;
+                                live_guard.fail_ref(Some(format!("degenerate_loop:{}", anomaly.reason)));
+                                if let Some(tx) = tx_opt.take() {
+                                    let _ = tx.send((data, Some(anomaly.clone())));
+                                }
+                                let notice = format!(
+                                    "\n\n{AGENTIC_STATUS_PREFIX} aborted degenerate {} loop on {} ({}); next turn will escalate off this backend.\n",
+                                    detection.channel, stream_meta.backend_id, detection.reason
+                                );
+                                let abort_frames = if let Some(rw) = rewriter.as_mut() {
+                                    rw.emit_loop_abort(&notice)
+                                } else {
+                                    format_anthropic_loop_abort_frames(&notice)
+                                };
+                                for frame in abort_frames {
+                                    yield Ok::<Bytes, std::io::Error>(frame);
+                                }
+                                break;
+                            }
                             if let Some(rw) = rewriter.as_mut() {
                                 for frame in rw.push_chunk(&b) {
                                     yield Ok::<Bytes, std::io::Error>(frame);
@@ -132,16 +203,18 @@ pub(crate) async fn handle_streaming_anthropic(
                             }
                         }
                         Some(Err(e)) => {
-                            stream_metrics.fail("upstream_error");
-                            stream_finalizer
-                                .finalize(
-                                    crate::litellm::TerminalStatus::StreamError,
-                                    Some("upstream_error"),
-                                    Some(&e.to_string()),
-                                    crate::litellm::ProviderCacheCounters::default(),
-                                )
-                                .await;
-                            live_guard.fail(Some(e.to_string()));
+                            if !finalized {
+                                stream_metrics.fail("upstream_error");
+                                stream_finalizer
+                                    .finalize(
+                                        crate::litellm::TerminalStatus::StreamError,
+                                        Some("upstream_error"),
+                                        Some(&e.to_string()),
+                                        crate::litellm::ProviderCacheCounters::default(),
+                                    )
+                                    .await;
+                                live_guard.fail(Some(e.to_string()));
+                            }
                             yield Err(std::io::Error::other(e));
                             return;
                         }
@@ -169,47 +242,97 @@ pub(crate) async fn handle_streaming_anthropic(
                 }
             }
         }
-        if let Some(rw) = rewriter.as_mut() {
-            for frame in rw.finish() {
-                yield Ok::<Bytes, std::io::Error>(frame);
+        if !finalized {
+            if let Some(rw) = rewriter.as_mut() {
+                for frame in rw.finish() {
+                    yield Ok::<Bytes, std::io::Error>(frame);
+                }
             }
-        }
-        stream_metrics.finish();
-        let mut data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
-        let raw = String::from_utf8_lossy(&data);
-        let usage = extract_token_usage_from_anthropic_sse(&raw);
-        let provider_cache = crate::litellm::provider_counters_from_sse(&raw);
-        let vllm_delta = crate::vllm_metrics::record_cache_observation(
-            &cache_state,
-            vllm_cache_before,
-            cache_session_id.as_deref(),
-            &cache_namespace,
-            &cache_repo,
-            &cache_task,
-            &observation_attempt,
-            &usage,
-            provider_cache,
-        )
-        .await;
-        let counters = crate::vllm_metrics::merge_provider_cache_from_delta(provider_cache, vllm_delta);
-        let cache_usage_event = crate::vllm_metrics::anthropic_cache_usage_sse_event(counters);
-        data.extend_from_slice(cache_usage_event.as_bytes());
-        let mut done_finalizer = stream_finalizer.clone();
-        done_finalizer.attempt_mut().first_token_at = first_token_at;
-        done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
-        done_finalizer
-            .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
+            let mut data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
+            let raw = String::from_utf8_lossy(&data);
+            let usage = extract_token_usage_from_anthropic_sse(&raw);
+            let provider_cache = crate::litellm::provider_counters_from_sse(&raw);
+            let stop_reason = optional_stop_reason_from_sse(&raw);
+            let vllm_delta = crate::vllm_metrics::record_cache_observation(
+                &cache_state,
+                vllm_cache_before,
+                cache_session_id.as_deref(),
+                &cache_namespace,
+                &cache_repo,
+                &cache_task,
+                &observation_attempt,
+                &usage,
+                provider_cache,
+            )
             .await;
-        live_guard.complete(Some("ok".to_string()));
-        yield Ok::<Bytes, std::io::Error>(Bytes::from(cache_usage_event));
-        if let Some(tx) = tx_opt.take() {
-            let _ = tx.send(data);
+            let counters =
+                crate::vllm_metrics::merge_provider_cache_from_delta(provider_cache, vllm_delta);
+            let cache_usage_event = crate::vllm_metrics::anthropic_cache_usage_sse_event(counters);
+            data.extend_from_slice(cache_usage_event.as_bytes());
+            let mut done_finalizer = stream_finalizer.clone();
+            done_finalizer.attempt_mut().first_token_at = first_token_at;
+            done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
+            let anomaly = if watchdog.is_empty_length_truncation(stop_reason.as_deref()) {
+                let reason = stop_reason.as_deref().unwrap_or("max_tokens");
+                let anomaly = StreamLoopAnomaly {
+                    kind: "empty_length_truncation".to_string(),
+                    backend_id: stream_meta.backend_id.clone(),
+                    model: stream_meta.model.clone(),
+                    reason: reason.to_string(),
+                    signature: "empty_length_truncation".to_string(),
+                    detail: format!(
+                        "stream ended with stop_reason={reason} and 0 content/tool_call tokens after {} reasoning chars",
+                        watchdog.reasoning_chars()
+                    ),
+                    reasoning_chars: watchdog.reasoning_chars(),
+                    content_chars: watchdog.content_chars(),
+                };
+                tracing::warn!(
+                    backend_id = %anomaly.backend_id,
+                    model = %anomaly.model,
+                    reason = %anomaly.reason,
+                    reasoning_chars = anomaly.reasoning_chars,
+                    "detected empty length-truncated Anthropic stream; recording loop escalation signal"
+                );
+                persist_stream_loop_event(
+                    &cache_state,
+                    cache_session_id.as_deref(),
+                    &cache_repo,
+                    stream_trajectory,
+                    stream_request_event_id,
+                    stream_correlation_id,
+                    &anomaly,
+                )
+                .await;
+                stream_metrics.fail("empty_length_truncation");
+                done_finalizer
+                    .finalize(
+                        crate::litellm::TerminalStatus::Cancelled,
+                        Some("empty_length_truncation"),
+                        Some(&anomaly.detail),
+                        counters,
+                    )
+                    .await;
+                live_guard.fail_ref(Some("empty_length_truncation".to_string()));
+                Some(anomaly)
+            } else {
+                stream_metrics.finish();
+                done_finalizer
+                    .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
+                    .await;
+                live_guard.complete_ref(Some("ok".to_string()));
+                None
+            };
+            yield Ok::<Bytes, std::io::Error>(Bytes::from(cache_usage_event));
+            if let Some(tx) = tx_opt.take() {
+                let _ = tx.send((data, anomaly));
+            }
         }
     };
 
     let state_bg = state.clone();
     tokio::spawn(async move {
-        if let Ok(raw_bytes) = done_rx.await {
+        if let Ok((raw_bytes, loop_anomaly)) = done_rx.await {
             persist_stream_completion(StreamCompletionPersistence {
                 state: state_bg,
                 raw_bytes,
@@ -227,6 +350,7 @@ pub(crate) async fn handle_streaming_anthropic(
                 request_event_id,
                 context_pack_id,
                 started,
+                loop_anomaly,
             })
             .await;
         }
