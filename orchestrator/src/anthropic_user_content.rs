@@ -2,26 +2,73 @@ use serde_json::Value;
 
 const MAX_EXTRACTED_USER_CONTENT_CHARS: usize = 8_000;
 
-/// Extract the latest real user text from an Anthropic request.
+/// Extract the latest real user text from an Anthropic or OpenAI request.
 ///
-/// Claude Code can prepend large `<system-reminder>` text blocks inside the
-/// user message before the actual prompt. Those reminders are context, not the
-/// user's current task, and they can otherwise dominate request classification.
+/// Harnesses like Claude Code and `omp` prepend `<system-reminder>` and
+/// `<system-injection>` blocks (or emit `"Please continue"` auto-continuations)
+/// inside user messages. Those are harness plumbing, not the user's coding task,
+/// and would otherwise skew intent classification and risk-profile matching.
 pub(crate) fn extract_user_content_from_anthropic(req: &Value) -> String {
+    extract_user_content_from_messages(req)
+}
+
+pub(crate) fn extract_user_content_from_messages(req: &Value) -> String {
     let Some(messages) = req.get("messages").and_then(|v| v.as_array()) else {
         return String::new();
     };
 
-    messages
+    let mut fallback: Option<String> = None;
+    for msg in messages
         .iter()
         .rev()
         .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .filter_map(|m| m.get("content").map(extract_real_text_from_content))
-        .find(|text| !text.trim().is_empty())
+    {
+        let Some(text) = msg.get("content").map(extract_real_text_from_content) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_trivial_continuation(trimmed) {
+            if fallback.is_none() {
+                fallback = Some(trimmed.to_string());
+            }
+            continue;
+        }
+        return trimmed
+            .chars()
+            .take(MAX_EXTRACTED_USER_CONTENT_CHARS)
+            .collect();
+    }
+
+    fallback
         .unwrap_or_default()
         .chars()
         .take(MAX_EXTRACTED_USER_CONTENT_CHARS)
         .collect()
+}
+
+fn is_trivial_continuation(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
+        "continue" | "please continue" | "keep going" | "go on" | "proceed"
+    )
+}
+
+pub(crate) fn extract_first_real_user_text(req: &Value) -> String {
+    let Some(messages) = req.get("messages").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .filter_map(|m| m.get("content").map(extract_real_text_from_content))
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default()
 }
 
 fn extract_real_text_from_content(content: &Value) -> String {
@@ -40,14 +87,23 @@ fn extract_real_text_from_content(content: &Value) -> String {
 }
 
 pub(crate) fn strip_system_reminders(text: &str) -> String {
+    let without_reminders = strip_xml_tag_block(text, "<system-reminder>", "</system-reminder>");
+    strip_xml_tag_block(
+        &without_reminders,
+        "<system-injection>",
+        "</system-injection>",
+    )
+}
+
+fn strip_xml_tag_block(text: &str, open_tag: &str, close_tag: &str) -> String {
     let mut remaining = text;
     let mut out = String::new();
 
-    while let Some(start) = remaining.find("<system-reminder>") {
+    while let Some(start) = remaining.find(open_tag) {
         out.push_str(&remaining[..start]);
-        let after_start = &remaining[start + "<system-reminder>".len()..];
-        if let Some(end) = after_start.find("</system-reminder>") {
-            remaining = &after_start[end + "</system-reminder>".len()..];
+        let after_start = &remaining[start + open_tag.len()..];
+        if let Some(end) = after_start.find(close_tag) {
+            remaining = &after_start[end + close_tag.len()..];
         } else {
             remaining = "";
         }
@@ -151,6 +207,55 @@ mod tests {
         assert_eq!(
             extract_user_content_from_anthropic(&req),
             "Run the smoke test command."
+        );
+    }
+
+    #[test]
+    fn extract_user_content_strips_system_injection_and_skips_please_continue() {
+        let req = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>Today: 2026-11-28</system-reminder>"
+                        },
+                        {
+                            "type": "text",
+                            "text": "Implement a binary search helper in src/search.rs"
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": "Working on it..."
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-injection>\nPrevious response hit the 8192-token output limit\n</system-injection>"
+                        },
+                        {
+                            "type": "text",
+                            "text": "Please continue"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let extracted = extract_user_content_from_messages(&req);
+        assert_eq!(
+            extracted,
+            "Implement a binary search helper in src/search.rs"
+        );
+        assert!(!extracted.contains("8192-token"));
+        assert_eq!(
+            extract_first_real_user_text(&req),
+            "Implement a binary search helper in src/search.rs"
         );
     }
 }

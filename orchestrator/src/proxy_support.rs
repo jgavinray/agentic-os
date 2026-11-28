@@ -48,20 +48,39 @@ pub(crate) fn litellm_route(
 }
 
 pub(crate) fn extract_user_content_openai(payload: &Value) -> String {
-    payload["messages"]
-        .as_array()
-        .and_then(|msgs| msgs.iter().rfind(|m| m["role"].as_str() == Some("user")))
-        .map(|m| {
-            if let Some(text) = m["content"].as_str() {
-                text.to_string()
-            } else {
-                m["content"].to_string()
-            }
-        })
-        .unwrap_or_default()
-        .chars()
-        .take(500)
-        .collect()
+    crate::anthropic_user_content::extract_user_content_from_messages(payload)
+}
+
+/// Derive a deterministic per-conversation sticky key from the conversation root
+/// (system prompt + first real user message). This keeps multi-turn tool loops
+/// sticky on one warm KV-cached backend while letting brand-new conversations
+/// under the same API key / namespace route fresh across the fleet.
+pub(crate) fn conversation_sticky_key(payload: &Value) -> Option<uuid::Uuid> {
+    use sha2::{Digest, Sha256};
+
+    let first_user = crate::anthropic_user_content::extract_first_real_user_text(payload);
+    if first_user.trim().is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    if let Some(sys) = payload.get("system") {
+        hasher.update(sys.to_string().as_bytes());
+    } else if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+        if let Some(sys_msg) = msgs.iter().find(|m| {
+            matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("system" | "developer")
+            )
+        }) {
+            hasher.update(sys_msg.to_string().as_bytes());
+        }
+    }
+    hasher.update(b"\x1e");
+    hasher.update(first_user.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Some(uuid::Uuid::from_bytes(bytes))
 }
 
 #[derive(Clone, Debug)]
@@ -194,4 +213,40 @@ pub(crate) async fn dispatch_non_streaming_raw(
         )
         .await;
     Ok((value, latency_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conversation_sticky_key;
+    use serde_json::json;
+
+    #[test]
+    fn conversation_sticky_key_is_stable_across_turns_and_isolates_new_conversations() {
+        let conv_a_turn1 = json!({
+            "messages": [
+                {"role": "system", "content": "You are omp."},
+                {"role": "user", "content": "Implement parser in src/parser.rs"}
+            ]
+        });
+        let conv_a_turn2 = json!({
+            "messages": [
+                {"role": "system", "content": "You are omp."},
+                {"role": "user", "content": "Implement parser in src/parser.rs"},
+                {"role": "assistant", "content": "Working on it."},
+                {"role": "user", "content": "Please continue"}
+            ]
+        });
+        let conv_b = json!({
+            "messages": [
+                {"role": "system", "content": "You are omp."},
+                {"role": "user", "content": "Explain how TCP congestion control works."}
+            ]
+        });
+
+        let k1 = conversation_sticky_key(&conv_a_turn1).expect("turn 1 key");
+        let k2 = conversation_sticky_key(&conv_a_turn2).expect("turn 2 key");
+        let k_other = conversation_sticky_key(&conv_b).expect("other conv key");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k_other);
+    }
 }

@@ -131,10 +131,12 @@ pub async fn messages(
                 (None, crate::fleet::TrajectorySignals::default())
             });
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
+    let sticky_key =
+        crate::proxy_support::conversation_sticky_key(&payload).or(active_trajectory_id);
     let fleet_target = match state.fleet.resolve(&crate::fleet::RouteRequest {
         requested_model: Some(&model),
         explicit_backend_id,
-        trajectory_id: active_trajectory_id,
+        trajectory_id: sticky_key,
         user_content: &user_content,
         intent: Some(request_classification.intent),
         recommended_route: Some(request_classification.recommended_route),

@@ -43,7 +43,7 @@ services:
       API_KEYS: "${API_KEYS:-sk-local-orchestrator,agent-os;sk-agent-clean-001,agent-os-clean-001;sk-agent-clean-002,agent-os-clean-002;sk-crusoe,crusoe}"
       DEFAULT_MODEL: "${DEFAULT_MODEL:-GLM-5.3-Flash}"
       DEFAULT_TASK: "${DEFAULT_TASK:-engineering}"
-      DEFAULT_MAX_TOKENS: "${DEFAULT_MAX_TOKENS:-8192}"
+      DEFAULT_MAX_TOKENS: "${DEFAULT_MAX_TOKENS:-32768}"
       MAX_MAX_TOKENS: "${MAX_MAX_TOKENS:-32768}"
       LITELLM_REQUEST_TIMEOUT_SECS: "${LITELLM_REQUEST_TIMEOUT_SECS:-900}"
       VLLM_METRICS_URL: "${VLLM_METRICS_URL:-http://192.168.0.43:8020/metrics}"
