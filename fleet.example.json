@@ -87,7 +87,7 @@
     {
       "name": "security_and_auth",
       "path_patterns": ["auth.rs", "policy/**", "secrets/**"],
-      "text_patterns": ["credential", "token", "privilege", "cve", "exploit"],
+      "text_patterns": ["credential", "auth token", "api_key", "jwt", "oauth", "privilege escalation", "cve-", "exploit", "rbac"],
       "min_role": "heavy",
       "min_effort": "high"
     }
