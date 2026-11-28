@@ -53,7 +53,7 @@ services:
       DATABASE_URL: postgresql://agent:agentpass@postgres:5432/agentstack
       LITELLM_SALT_KEY: "${LITELLM_SALT_KEY:?LITELLM_SALT_KEY must be set in .env - generate with: openssl rand -hex 32}"
       STORE_MODEL_IN_DB: "True"
-      AGENTIC_STRONG_PREFIX_CANARY_API_BASE: "${AGENTIC_STRONG_PREFIX_CANARY_API_BASE:-http://192.168.0.33:8000/v1}"
+      AGENTIC_STRONG_PREFIX_CANARY_API_BASE: "${AGENTIC_STRONG_PREFIX_CANARY_API_BASE:-http://192.168.0.43:8020/v1}"
       AGENTIC_STRONG_PREFIX_CANARY_API_KEY: "${AGENTIC_STRONG_PREFIX_CANARY_API_KEY:-local-key}"
     volumes:
       - ./litellm-config.yaml:/app/config.yaml:ro
@@ -116,14 +116,20 @@ services:
       - "8088:8088"
     volumes:
       - ./models:/data/models:ro
+      - ./fleet.json:/etc/agentic-os/fleet.json:ro
     environment:
       DATABASE_URL: postgresql://agent:agentpass@postgres:5432/agentstack
       CAPTURE_DATABASE_URL: "${CAPTURE_DATABASE_URL:-postgresql://agent:agentpass@postgres:5432/agentstack_capture}"
       QDRANT_URL: http://qdrant:6333
       LITELLM_URL: http://litellm:4000/v1
       LITELLM_KEY: sk-local-agentstack
+      FLEET_CONFIG_PATH: "${FLEET_CONFIG_PATH:-/etc/agentic-os/fleet.json}"
+      PREFIX_MODE: "${PREFIX_MODE:-strict}"
+      STARTUP_BACKFILL_BLOCKING: "${STARTUP_BACKFILL_BLOCKING:-false}"
+      STREAM_HEARTBEAT_INTERVAL_MS: "${STREAM_HEARTBEAT_INTERVAL_MS:-2000}"
+      STREAM_STATUS_IN_REASONING: "${STREAM_STATUS_IN_REASONING:-true}"
       API_KEYS: sk-local-orchestrator,agent-os;sk-agent-clean-001,agent-os-clean-001;sk-agent-clean-002,agent-os-clean-002;sk-crusoe,crusoe
-      DEFAULT_MODEL: qwen3.6-27b
+      DEFAULT_MODEL: "${DEFAULT_MODEL:-GLM-5.3-Flash}"
       DEFAULT_MAX_TOKENS: "${DEFAULT_MAX_TOKENS:-8192}"
       MAX_MAX_TOKENS: "${MAX_MAX_TOKENS:-32768}"
       LITELLM_REQUEST_TIMEOUT_SECS: "${LITELLM_REQUEST_TIMEOUT_SECS:-900}"
@@ -132,7 +138,7 @@ services:
       SUMMARIZER_BASE_URL: "${SUMMARIZER_BASE_URL:-http://summarizer:8080/v1}"
       SUMMARIZER_MODEL: "${SUMMARIZER_MODEL:-qwen2.5-3b-instruct-q4_k_m}"
       TOTAL_RECALL_URL: "${TOTAL_RECALL_URL:-http://total-recall:8811}"
-      VLLM_METRICS_URL: "${VLLM_METRICS_URL:-http://192.168.0.33:8000/metrics}"
+      VLLM_METRICS_URL: "${VLLM_METRICS_URL:-http://192.168.0.43:8020/metrics}"
       SUMMARIZER_MAX_TOKENS: "${SUMMARIZER_MAX_TOKENS:-384}"
       BACKGROUND_WORK_CONCURRENCY: "${BACKGROUND_WORK_CONCURRENCY:-4}"
       CONTEXT_CACHE_TTL_MS: "${CONTEXT_CACHE_TTL_MS:-300000}"

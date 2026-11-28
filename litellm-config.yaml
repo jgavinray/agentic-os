@@ -1,58 +1,56 @@
 model_list:
-  - model_name: gemma-4-31b
+  - model_name: GLM-5.3-Flash
     litellm_params:
-      model: openai/gemma-4-31b
-      api_base: http://192.168.0.196:8000/v1
+      model: openai/GLM-5.3-Flash
+      api_base: http://192.168.0.43:8020/v1
       api_key: local-key
       timeout: 900
       stream_timeout: 900
     model_info:
-      id: gemma-4-31b
-      base_model: gemma-4-31b
+      id: tensorfold-glm205
+      base_model: GLM-5.3-Flash
       mode: chat
       input_cost_per_token: 0
       output_cost_per_token: 0
-      max_input_tokens: 65536
-  - model_name: qwen3.6-27b
+      max_input_tokens: 524288
+  - model_name: dsv41
     litellm_params:
-      model: openai/qwen3.6-27b
-      api_base: http://192.168.0.196:8001/v1
+      model: openai/dsv41
+      api_base: http://100.99.40.19:18080/v1
       api_key: local-key
-      extra_body:
-        chat_template_kwargs:
-          enable_thinking: false
       timeout: 900
       stream_timeout: 900
     model_info:
-      id: qwen3.6-27b
-      base_model: qwen3.6-27b
+      id: tensorfold-dsv41-halo1
+      base_model: dsv41
       mode: chat
       input_cost_per_token: 0
       output_cost_per_token: 0
-      max_input_tokens: 65536
-  - model_name: qwen36-35b-heretic
+      max_input_tokens: 399342
+  - model_name: GLM-5.3-EXL3
     litellm_params:
-      model: openai/qwen36-35b-heretic
-      api_base: http://192.168.0.33:8000/v1
+      model: openai/GLM-5.3-EXL3
+      api_base: http://192.168.0.33:8888/v1
       api_key: local-key
-      extra_body:
-        chat_template_kwargs:
-          enable_thinking: false
-      timeout: 300
-      stream_timeout: 300
+      timeout: 900
+      stream_timeout: 900
+    model_info:
+      id: tensorfold-glm53
+      base_model: GLM-5.3-EXL3
+      mode: chat
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+      max_input_tokens: 499712
   - model_name: agentic/strong-prefix-canary
     litellm_params:
-      model: openai/qwen36-35b-heretic
+      model: openai/GLM-5.3-Flash
       api_base: os.environ/AGENTIC_STRONG_PREFIX_CANARY_API_BASE
       api_key: os.environ/AGENTIC_STRONG_PREFIX_CANARY_API_KEY
-      extra_body:
-        chat_template_kwargs:
-          enable_thinking: false
-      timeout: 300
-      stream_timeout: 300
+      timeout: 900
+      stream_timeout: 900
     model_info:
       id: agentic-strong-prefix-canary
-      base_model: qwen36-35b-heretic
+      base_model: GLM-5.3-Flash
       mode: chat
       input_cost_per_token: 0
       output_cost_per_token: 0
@@ -65,7 +63,7 @@ general_settings:
 litellm_settings:
   # Local OpenAI-compatible models don't support the Responses API (/v1/responses).
   # This forces /v1/messages calls to route through chat/completions instead,
-  # preventing LiteLLM ≥1.84 from breaking multi-turn conversations.
+  # preventing LiteLLM >=1.84 from breaking multi-turn conversations.
   use_chat_completions_url_for_anthropic_messages: true
   # Claude Code sends Anthropic-specific params (reasoning_effort, context_management)
   # that OpenAI-compatible local models don't support. Drop them silently.

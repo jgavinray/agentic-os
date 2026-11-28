@@ -14,6 +14,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 base_url: "http://hyper03:8001/v1".to_string(),
                 api_key: "local".to_string(),
                 model: "Qwen/Qwen3.8-Flash-Next".to_string(),
+                aliases: vec![],
                 family: Some(ModelFamily::Qwen38Flash),
                 roles: vec![FleetRole::Fast, FleetRole::Subagent],
                 prefix_mode: Some(PrefixMode::Strict),
@@ -33,6 +34,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 base_url: "http://spark-head:8888/v1".to_string(),
                 api_key: "local".to_string(),
                 model: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+                aliases: vec![],
                 family: Some(ModelFamily::DeepSeekV41Flash),
                 roles: vec![FleetRole::Coder],
                 prefix_mode: Some(PrefixMode::Strict),
@@ -52,6 +54,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 base_url: "http://hyper03:8002/v1".to_string(),
                 api_key: "local".to_string(),
                 model: "zai-org/GLM-5.3-Flash".to_string(),
+                aliases: vec![],
                 family: Some(ModelFamily::Glm53Flash),
                 roles: vec![FleetRole::Agent, FleetRole::Critic],
                 prefix_mode: Some(PrefixMode::Strict),
@@ -71,6 +74,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 base_url: "http://hyper03:8003/v1".to_string(),
                 api_key: "local".to_string(),
                 model: "zai-org/GLM-5.3".to_string(),
+                aliases: vec![],
                 family: Some(ModelFamily::Glm53),
                 roles: vec![FleetRole::Heavy],
                 prefix_mode: Some(PrefixMode::Strict),
@@ -399,10 +403,107 @@ fn strict_prefix_user_tail_keeps_system_and_tools_untouched() {
 }
 
 #[test]
-fn fleet_example_json_parses_cleanly() {
-    let raw = include_str!("../../../fleet.example.json");
-    let cfg = FleetConfig::from_json_str(raw).expect("fleet.example.json should parse");
-    assert_eq!(cfg.backends.len(), 4);
+fn fleet_json_and_example_configure_three_live_tensorfold_models() {
+    let live_raw = include_str!("../../../fleet.json");
+    let example_raw = include_str!("../../../fleet.example.json");
+    assert_eq!(live_raw, example_raw);
+
+    let cfg = FleetConfig::from_json_str(live_raw).expect("fleet.json should parse");
+    assert_eq!(cfg.backends.len(), 3);
     assert_eq!(cfg.default_prefix_mode, Some(PrefixMode::Strict));
     assert_eq!(cfg.risk_profiles.len(), 2);
+
+    assert_eq!(cfg.backends[0].id, "tensorfold-glm205");
+    assert_eq!(cfg.backends[0].kind, BackendKind::TensorFold);
+    assert_eq!(cfg.backends[0].model, "GLM-5.3-Flash");
+    assert!(cfg.backends[0].supports_anthropic_messages);
+
+    assert_eq!(cfg.backends[1].id, "tensorfold-dsv41-halo1");
+    assert_eq!(cfg.backends[1].model, "dsv41");
+    assert!(cfg.backends[1].supports_anthropic_messages);
+
+    assert_eq!(cfg.backends[2].id, "tensorfold-glm53");
+    assert_eq!(cfg.backends[2].model, "GLM-5.3-EXL3");
+    assert!(!cfg.backends[2].supports_anthropic_messages);
+}
+
+#[test]
+fn model_family_infers_live_tensorfold_model_names() {
+    assert_eq!(
+        ModelFamily::infer_from_model_name("dsv41"),
+        ModelFamily::DeepSeekV41Flash
+    );
+    assert_eq!(
+        ModelFamily::infer_from_model_name("GLM-5.3-Flash"),
+        ModelFamily::Glm53Flash
+    );
+    assert_eq!(
+        ModelFamily::infer_from_model_name("GLM-5.3-EXL3"),
+        ModelFamily::Glm53
+    );
+}
+
+#[test]
+fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "audit auth.rs"}]});
+
+    // OpenAI endpoint requesting opus / GLM-5.3-EXL3 routes straight to tensorfold-glm53.
+    let openai_heavy = router
+        .resolve(&RouteRequest {
+            requested_model: Some("glm53"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "audit auth.rs",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::High,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(openai_heavy.backend.id, "tensorfold-glm53");
+    assert_eq!(openai_heavy.backend.model, "GLM-5.3-EXL3");
+
+    // Anthropic /v1/messages endpoint requesting opus or GLM-5.3-EXL3 avoids the 404 on
+    // tensorfold-glm53 and selects an Anthropic-capable TensorFold backend instead.
+    let anthropic_heavy = router
+        .resolve(&RouteRequest {
+            requested_model: Some("claude-opus-4-6"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "audit auth.rs",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::High,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: true,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(anthropic_heavy.backend.supports_anthropic_messages);
+    assert_eq!(anthropic_heavy.backend.id, "tensorfold-glm205");
+
+    // Coder alias (`deepseek-v41-flash`) resolves to tensorfold-dsv41-halo1 on both endpoints.
+    let coder = router
+        .resolve(&RouteRequest {
+            requested_model: Some("deepseek-v41-flash"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "fix parser",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: true,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(coder.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(coder.backend.model, "dsv41");
 }

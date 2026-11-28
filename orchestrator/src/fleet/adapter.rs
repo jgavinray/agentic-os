@@ -56,46 +56,51 @@ pub fn apply_model_adapter(
     match family {
         ModelFamily::Glm53 => {
             // GLM-5.3 has mandatory reasoning (`low` | `high` | `max`).
-            let glm_effort = match effort {
-                ReasoningEffort::Off | ReasoningEffort::Low => "low",
-                ReasoningEffort::Medium | ReasoningEffort::High => "high",
-                ReasoningEffort::Max => "max",
-            };
-            req["reasoning_effort"] = Value::String(glm_effort.to_string());
+            if !is_anthropic_endpoint {
+                let glm_effort = match effort {
+                    ReasoningEffort::Off | ReasoningEffort::Low => "low",
+                    ReasoningEffort::Medium | ReasoningEffort::High => "high",
+                    ReasoningEffort::Max => "max",
+                };
+                req["reasoning_effort"] = Value::String(glm_effort.to_string());
+            }
         }
         ModelFamily::Glm53Flash => {
-            let glm_effort = match effort {
-                ReasoningEffort::Off | ReasoningEffort::Low => "low",
-                ReasoningEffort::Medium | ReasoningEffort::High => "high",
-                ReasoningEffort::Max => "max",
-            };
-            req["reasoning_effort"] = Value::String(glm_effort.to_string());
-            if has_tools && !is_anthropic_endpoint {
-                ensure_chat_template_kwargs(req)
-                    .insert("clear_thinking".to_string(), Value::Bool(false));
-                if is_stream && req.get("tool_stream").is_none() {
-                    req["tool_stream"] = Value::Bool(true);
+            if !is_anthropic_endpoint {
+                let glm_effort = match effort {
+                    ReasoningEffort::Off | ReasoningEffort::Low => "low",
+                    ReasoningEffort::Medium | ReasoningEffort::High => "high",
+                    ReasoningEffort::Max => "max",
+                };
+                req["reasoning_effort"] = Value::String(glm_effort.to_string());
+                if has_tools {
+                    ensure_chat_template_kwargs(req)
+                        .insert("clear_thinking".to_string(), Value::Bool(false));
+                    if is_stream && req.get("tool_stream").is_none() {
+                        req["tool_stream"] = Value::Bool(true);
+                    }
                 }
             }
         }
         ModelFamily::DeepSeekV41Flash => {
-            // DeepSeek-V4.1-Flash-1017 takes `enable_thinking` + numeric `reasoning_effort` (1..100)
-            // in `chat_template_kwargs`.
-            let (enable_thinking, numeric_effort) = match effort {
-                ReasoningEffort::Off => (false, None),
-                ReasoningEffort::Low => (true, Some(25)),
-                ReasoningEffort::Medium => (true, Some(50)),
-                ReasoningEffort::High => (true, Some(80)),
-                ReasoningEffort::Max => (true, Some(100)),
-            };
-            let kwargs = ensure_chat_template_kwargs(req);
-            kwargs.insert("enable_thinking".to_string(), Value::Bool(enable_thinking));
-            if let Some(level) = numeric_effort {
-                kwargs.insert("reasoning_effort".to_string(), json!(level));
-            }
-            // Remove top-level string `reasoning_effort` if present so vLLM's DeepSeek
-            // handler reads the numeric value cleanly from `chat_template_kwargs`.
+            // DeepSeek-V4.1-Flash takes `enable_thinking` + numeric `reasoning_effort` (1..100)
+            // in `chat_template_kwargs` on OpenAI chat/completions endpoints.
+            // Keep native Anthropic /v1/messages requests strictly Anthropic-shaped.
             if !is_anthropic_endpoint {
+                let (enable_thinking, numeric_effort) = match effort {
+                    ReasoningEffort::Off => (false, None),
+                    ReasoningEffort::Low => (true, Some(25)),
+                    ReasoningEffort::Medium => (true, Some(50)),
+                    ReasoningEffort::High => (true, Some(80)),
+                    ReasoningEffort::Max => (true, Some(100)),
+                };
+                let kwargs = ensure_chat_template_kwargs(req);
+                kwargs.insert("enable_thinking".to_string(), Value::Bool(enable_thinking));
+                if let Some(level) = numeric_effort {
+                    kwargs.insert("reasoning_effort".to_string(), json!(level));
+                }
+                // Remove top-level string `reasoning_effort` if present so the DeepSeek
+                // handler reads the numeric value cleanly from `chat_template_kwargs`.
                 if let Some(obj) = req.as_object_mut() {
                     if obj
                         .get("reasoning_effort")
@@ -108,18 +113,20 @@ pub fn apply_model_adapter(
             }
         }
         ModelFamily::Qwen38Flash => {
-            let budget = match effort {
-                ReasoningEffort::Off => None,
-                ReasoningEffort::Low => Some(2048),
-                ReasoningEffort::Medium => Some(8192),
-                ReasoningEffort::High => Some(16384),
-                ReasoningEffort::Max => Some(32768),
-            };
-            ensure_chat_template_kwargs(req)
-                .insert("enable_thinking".to_string(), Value::Bool(budget.is_some()));
-            if let Some(tokens) = budget {
-                if !is_anthropic_endpoint && req.get("thinking_token_budget").is_none() {
-                    req["thinking_token_budget"] = json!(tokens);
+            if !is_anthropic_endpoint {
+                let budget = match effort {
+                    ReasoningEffort::Off => None,
+                    ReasoningEffort::Low => Some(2048),
+                    ReasoningEffort::Medium => Some(8192),
+                    ReasoningEffort::High => Some(16384),
+                    ReasoningEffort::Max => Some(32768),
+                };
+                ensure_chat_template_kwargs(req)
+                    .insert("enable_thinking".to_string(), Value::Bool(budget.is_some()));
+                if let Some(tokens) = budget {
+                    if req.get("thinking_token_budget").is_none() {
+                        req["thinking_token_budget"] = json!(tokens);
+                    }
                 }
             }
         }

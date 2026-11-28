@@ -126,12 +126,17 @@ pub async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap)
             .into_iter()
             .map(|b| {
                 serde_json::json!({
-                    "id": b.id,
+                    "id": b.model,
+                    "backend_id": b.id,
                     "object": "model",
                     "owned_by": b.kind.as_str(),
                     "served_model": b.model,
+                    "aliases": b.aliases,
                     "family": b.effective_family().as_str(),
                     "roles": b.roles,
+                    "context_length": b.max_model_len,
+                    "max_model_len": b.max_model_len,
+                    "supports_anthropic_messages": b.supports_anthropic_messages,
                     "prefix_mode": b.effective_prefix_mode(state.prefix_mode).as_str(),
                     "healthy": state.fleet.is_healthy(&b.id),
                 })

@@ -150,7 +150,7 @@ impl FleetRouter {
         let escalation =
             evaluate_escalation(base_role, req.base_effort, req.signals, &matched_profiles);
 
-        // 1. Explicit backend override via header (`x-agent-backend`) or exact backend id / model name.
+        // 1. Explicit backend override via header (`x-agent-backend`) or exact backend id / model name / alias.
         if let Some(explicit_id) = req.explicit_backend_id {
             if let Some(backend) = enabled.iter().copied().find(|b| b.id == explicit_id) {
                 return self.finalize_target(
@@ -159,16 +159,16 @@ impl FleetRouter {
                     estimated_tokens,
                     escalation,
                     req.trajectory_id,
+                    req.is_anthropic_endpoint,
                     "explicit_backend_header",
                 );
             }
         }
         if let Some(requested_model) = req.requested_model {
-            if let Some(backend) = enabled
-                .iter()
-                .copied()
-                .find(|b| b.id == requested_model || b.model == requested_model)
-            {
+            if let Some(backend) = enabled.iter().copied().find(|b| {
+                b.matches_model_name(requested_model)
+                    && backend_supports_endpoint(b, req.is_anthropic_endpoint)
+            }) {
                 if !escalation.break_sticky_affinity {
                     return self.finalize_target(
                         backend,
@@ -176,6 +176,7 @@ impl FleetRouter {
                         estimated_tokens,
                         escalation,
                         req.trajectory_id,
+                        req.is_anthropic_endpoint,
                         "exact_model_match",
                     );
                 }
@@ -189,6 +190,7 @@ impl FleetRouter {
                     if let Some(backend) = enabled.iter().copied().find(|b| b.id == sticky_id) {
                         if self.is_healthy(&backend.id)
                             && backend_fits_prompt(backend, estimated_tokens)
+                            && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
                         {
                             return self.finalize_target(
                                 backend,
@@ -196,6 +198,7 @@ impl FleetRouter {
                                 estimated_tokens,
                                 escalation,
                                 Some(trajectory_id),
+                                req.is_anthropic_endpoint,
                                 "trajectory_sticky_affinity",
                             );
                         }
@@ -276,10 +279,12 @@ impl FleetRouter {
             estimated_tokens,
             escalation,
             req.trajectory_id,
+            req.is_anthropic_endpoint,
             &reason,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_target(
         &self,
         backend: &BackendConfig,
@@ -287,6 +292,7 @@ impl FleetRouter {
         estimated_tokens: usize,
         escalation: EscalationDecision,
         trajectory_id: Option<Uuid>,
+        is_anthropic_endpoint: bool,
         reason: &str,
     ) -> Result<Option<ResolvedTarget>, KvGuardError> {
         let selected = if backend_fits_prompt(backend, estimated_tokens) {
@@ -294,7 +300,17 @@ impl FleetRouter {
         } else if let Some(spillover) = enabled
             .iter()
             .copied()
-            .find(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
+            .find(|b| {
+                self.is_healthy(&b.id)
+                    && backend_supports_endpoint(b, is_anthropic_endpoint)
+                    && backend_fits_prompt(b, estimated_tokens)
+            })
+            .or_else(|| {
+                enabled
+                    .iter()
+                    .copied()
+                    .find(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
+            })
         {
             tracing::warn!(
                 original_backend = %backend.id,
@@ -363,6 +379,12 @@ impl FleetRouter {
             },
         );
     }
+}
+
+fn backend_supports_endpoint(backend: &BackendConfig, is_anthropic_endpoint: bool) -> bool {
+    !is_anthropic_endpoint
+        || backend.supports_anthropic_messages
+        || backend.kind == BackendKind::LiteLlm
 }
 
 fn backend_fits_prompt(backend: &BackendConfig, estimated_tokens: usize) -> bool {

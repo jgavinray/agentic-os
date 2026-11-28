@@ -80,6 +80,7 @@ pub async fn fetch_cache_snapshot(
 
 pub fn parse_cache_snapshot(text: &str) -> VllmCacheSnapshot {
     let mut snapshot = VllmCacheSnapshot::default();
+    let mut tensorfold_health_cached: i64 = 0;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -98,9 +99,18 @@ pub fn parse_cache_snapshot(text: &str) -> VllmCacheSnapshot {
         match metric {
             "vllm:prefix_cache_queries_total" => snapshot.prefix_cache_queries += rounded,
             "vllm:prefix_cache_hits_total" => snapshot.prefix_cache_hits += rounded,
-            "vllm:prompt_tokens_total" => snapshot.prompt_tokens_total += rounded,
-            "vllm:prompt_tokens_cached_total" => snapshot.prompt_tokens_cached += rounded,
-            "vllm:kv_cache_usage_perc" => {
+            "vllm:prompt_tokens_total" | "tensorfold:prompt_tokens_total" => {
+                snapshot.prompt_tokens_total += rounded
+            }
+            "vllm:prompt_tokens_cached_total" | "tensorfold:prompt_tokens_cached_total" => {
+                snapshot.prompt_tokens_cached += rounded
+            }
+            "tensorfold_health:cached_tokens_total" => {
+                tensorfold_health_cached += rounded;
+            }
+            "vllm:kv_cache_usage_perc"
+            | "tensorfold:kv_cache_usage_perc"
+            | "tensorfold:kv_cache_usage_ratio" => {
                 snapshot.kv_cache_usage_perc = Some(
                     snapshot
                         .kv_cache_usage_perc
@@ -118,6 +128,13 @@ pub fn parse_cache_snapshot(text: &str) -> VllmCacheSnapshot {
             }
             _ => {}
         }
+    }
+    if tensorfold_health_cached > snapshot.prompt_tokens_cached {
+        snapshot.prompt_tokens_cached = tensorfold_health_cached;
+    }
+    if snapshot.prefix_cache_queries == 0 && snapshot.prompt_tokens_total > 0 {
+        snapshot.prefix_cache_queries = snapshot.prompt_tokens_total;
+        snapshot.prefix_cache_hits = snapshot.prompt_tokens_cached;
     }
     snapshot
 }
@@ -165,5 +182,40 @@ vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.25
         let delta = after.delta_since(before);
         assert_eq!(delta.prefix_cache_queries_delta, 25);
         assert_eq!(delta.prefix_cache_hits_delta, 10);
+    }
+
+    #[test]
+    fn parses_tensorfold_cache_metrics_both_variants() {
+        let glm_flash = r#"
+# TYPE tensorfold:prompt_tokens_total counter
+tensorfold:prompt_tokens_total 147366318
+# TYPE tensorfold:prompt_tokens_cached_total counter
+tensorfold:prompt_tokens_cached_total 58658816
+# TYPE tensorfold:kv_cache_usage_ratio gauge
+tensorfold:kv_cache_usage_ratio{pool="0"} 0.12
+# TYPE tensorfold:kv_cache_usage_perc gauge
+tensorfold:kv_cache_usage_perc{stream="0"} 0.15
+"#;
+        let snap1 = parse_cache_snapshot(glm_flash);
+        assert_eq!(snap1.prompt_tokens_total, 147_366_318);
+        assert_eq!(snap1.prompt_tokens_cached, 58_658_816);
+        assert_eq!(snap1.prefix_cache_queries, 147_366_318);
+        assert_eq!(snap1.prefix_cache_hits, 58_658_816);
+        assert_eq!(snap1.kv_cache_usage_perc, Some(0.15));
+
+        let glm_full = r#"
+# TYPE tensorfold:prompt_tokens_total counter
+tensorfold:prompt_tokens_total 449000626
+# TYPE tensorfold_health:cached_tokens_total counter
+tensorfold_health:cached_tokens_total 444515655
+# TYPE tensorfold:kv_cache_usage_ratio gauge
+tensorfold:kv_cache_usage_ratio{pool="0"} 0.08
+"#;
+        let snap2 = parse_cache_snapshot(glm_full);
+        assert_eq!(snap2.prompt_tokens_total, 449_000_626);
+        assert_eq!(snap2.prompt_tokens_cached, 444_515_655);
+        assert_eq!(snap2.prefix_cache_queries, 449_000_626);
+        assert_eq!(snap2.prefix_cache_hits, 444_515_655);
+        assert_eq!(snap2.kv_cache_usage_perc, Some(0.08));
     }
 }
