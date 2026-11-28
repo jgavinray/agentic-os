@@ -160,7 +160,7 @@ pub(crate) async fn handle_streaming_anthropic(
                     if !first_seen && last_visible_progress_at.elapsed() >= visible_progress_interval {
                         if let Some(rw) = rewriter.as_ref() {
                             let elapsed_secs = (elapsed_ms / 1000).max(1);
-                            if let Some(frame) = rw.emit_progress(&stream_meta.prefill_progress_line(elapsed_secs)) {
+                            if let Some(frame) = rw.emit_progress(&stream_meta.prefill_progress_line(elapsed_secs, live_guard.prefill_rate())) {
                                 last_visible_progress_at = std::time::Instant::now();
                                 yield Ok::<Bytes, std::io::Error>(frame);
                             }

@@ -129,7 +129,6 @@ pub(crate) async fn handle_streaming(
                         }
                         Some(Err(e)) => {
                             if !finalized {
-                                finalized = true;
                                 stream_metrics.fail("upstream_error");
                                 stream_finalizer
                                     .finalize(
@@ -164,7 +163,7 @@ pub(crate) async fn handle_streaming(
                         let elapsed_secs = (elapsed_ms / 1000).max(1);
                         yield Ok::<Bytes, std::io::Error>(format_openai_reasoning_status_chunk(
                             &stream_meta.model,
-                            &stream_meta.prefill_progress_line(elapsed_secs),
+                            &stream_meta.prefill_progress_line(elapsed_secs, live_guard.prefill_rate()),
                         ));
                     }
                 }

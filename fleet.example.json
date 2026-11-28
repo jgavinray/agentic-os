@@ -23,6 +23,7 @@
       "min_temperature": 0.6,
       "default_top_k": 40,
       "max_top_k": 56,
+      "prefill_tokens_per_sec": 2400,
       "supports_anthropic_messages": true,
       "enabled": true
     },

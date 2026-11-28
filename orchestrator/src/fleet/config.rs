@@ -255,6 +255,10 @@ pub struct BackendConfig {
     /// Optional upper bound for `top_k` clamping (e.g. 56 for TensorFold's sampler).
     #[serde(default)]
     pub max_top_k: Option<u32>,
+    /// Observed cold prefill speed (tokens/sec) used to seed live prefill progress/ETA
+    /// estimates before the control plane has learned a rate from real traffic.
+    #[serde(default)]
+    pub prefill_tokens_per_sec: Option<f64>,
     #[serde(default)]
     pub supports_anthropic_messages: bool,
     #[serde(default = "default_true")]

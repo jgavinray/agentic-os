@@ -443,6 +443,13 @@ pub async fn messages(
             emit_reasoning_status,
         }
     };
+    if let Some(target) = fleet_target.as_ref() {
+        if let Some(rate) = target.backend.prefill_tokens_per_sec {
+            state
+                .live_status
+                .seed_prefill_rate(&target.backend.id, rate);
+        }
+    }
     let live_guard = state.live_status.begin_request(
         &repo,
         &task,
