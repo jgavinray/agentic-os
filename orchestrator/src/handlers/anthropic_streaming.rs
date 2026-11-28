@@ -7,7 +7,10 @@ use crate::handlers_anthropic_upstream::dispatch_anthropic_streaming_with_retry;
 use crate::handlers_stream_persistence::{
     persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
 };
-use crate::live_status::{format_anthropic_ping_heartbeat, ActiveRequestGuard, StreamFeedbackMeta};
+use crate::live_status::{
+    format_anthropic_ping_heartbeat, ActiveRequestGuard, AnthropicStreamRewriter,
+    StreamFeedbackMeta,
+};
 use crate::proxy_support::UpstreamEndpoint;
 use crate::sse::extract_token_usage_from_anthropic_sse;
 use crate::state::AppState;
@@ -83,8 +86,16 @@ pub(crate) async fn handle_streaming_anthropic(
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
+        let mut rewriter = stream_meta
+            .emit_reasoning_status
+            .then(AnthropicStreamRewriter::new);
 
-        // Emit immediate spec-compliant Anthropic ping + SSE comment while prefill starts.
+        // Emit immediate routing feedback into Claude Code / Anthropic clients:
+        // when `emit_reasoning_status` is enabled, open a valid `thinking` block at
+        // index 0 immediately so the UI shows routing status while vLLM prefills.
+        if let Some(rw) = rewriter.as_mut() {
+            yield Ok::<Bytes, std::io::Error>(rw.emit_preamble(&stream_meta));
+        }
         yield Ok::<Bytes, std::io::Error>(format_anthropic_ping_heartbeat(
             "prefill",
             &stream_meta.backend_id,
@@ -103,8 +114,15 @@ pub(crate) async fn handle_streaming_anthropic(
                                 stream_metrics.first_token();
                                 live_guard.mark_first_token();
                             }
+                            // Preserve raw upstream bytes for usage/persistence accounting.
                             if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
-                            yield Ok::<Bytes, std::io::Error>(b);
+                            if let Some(rw) = rewriter.as_mut() {
+                                for frame in rw.push_chunk(&b) {
+                                    yield Ok::<Bytes, std::io::Error>(frame);
+                                }
+                            } else {
+                                yield Ok::<Bytes, std::io::Error>(b);
+                            }
                         }
                         Some(Err(e)) => {
                             stream_metrics.fail("upstream_error");
@@ -133,6 +151,11 @@ pub(crate) async fn handle_streaming_anthropic(
                         elapsed_ms,
                     ));
                 }
+            }
+        }
+        if let Some(rw) = rewriter.as_mut() {
+            for frame in rw.finish() {
+                yield Ok::<Bytes, std::io::Error>(frame);
             }
         }
         stream_metrics.finish();

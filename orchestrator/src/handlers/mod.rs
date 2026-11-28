@@ -69,7 +69,7 @@ pub(crate) use crate::routes::tools::{
     derive_tool_authorization_policy, tool_authorization_classification_text,
 };
 pub use crate::routes::validations::validations;
-pub use anthropic_messages::messages;
+pub use anthropic_messages::{count_tokens, messages};
 pub use chat_completions::chat_completions;
 
 #[cfg(test)]

@@ -450,8 +450,12 @@ pub fn format_anthropic_ping_heartbeat(phase: &str, backend: &str, elapsed_ms: u
 }
 
 /// Strip previously emitted `[agentic-os] ...` status lines from incoming assistant
-/// `reasoning_content` fields on subsequent turns so they never contaminate the
-/// model's own context or vLLM's KV prefix cache.
+/// reasoning fields on subsequent turns so they never contaminate the model's own
+/// context or vLLM's KV prefix cache.
+///
+/// Handles both:
+/// - OpenAI-style `messages[*].reasoning_content` strings
+/// - Anthropic-style `messages[*].content[*]` blocks with `type == "thinking"`
 pub fn strip_agentic_status_from_messages(req: &mut Value) {
     let Some(messages) = req.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -460,25 +464,305 @@ pub fn strip_agentic_status_from_messages(req: &mut Value) {
         if msg.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
-        let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str) else {
-            continue;
-        };
-        if !rc.contains(AGENTIC_STATUS_PREFIX) {
-            continue;
-        }
-        let cleaned: Vec<&str> = rc
-            .lines()
-            .filter(|line| !line.trim_start().starts_with(AGENTIC_STATUS_PREFIX))
-            .collect();
-        let joined = cleaned.join("\n");
-        if joined.trim().is_empty() {
-            if let Some(obj) = msg.as_object_mut() {
-                obj.remove("reasoning_content");
+        // 1. OpenAI `reasoning_content`
+        if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str) {
+            if rc.contains(AGENTIC_STATUS_PREFIX) {
+                let cleaned = strip_status_lines(rc);
+                if cleaned.trim().is_empty() {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.remove("reasoning_content");
+                    }
+                } else {
+                    msg["reasoning_content"] = Value::String(cleaned);
+                }
             }
-        } else {
-            msg["reasoning_content"] = Value::String(joined);
+        }
+        // 2. Anthropic `content` array `thinking` blocks
+        if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+            blocks.retain_mut(|block| {
+                if block.get("type").and_then(Value::as_str) != Some("thinking") {
+                    return true;
+                }
+                let Some(thinking) = block.get("thinking").and_then(Value::as_str) else {
+                    return true;
+                };
+                if !thinking.contains(AGENTIC_STATUS_PREFIX) {
+                    return true;
+                }
+                let cleaned = strip_status_lines(thinking);
+                if cleaned.trim().is_empty() {
+                    false
+                } else {
+                    block["thinking"] = Value::String(cleaned);
+                    true
+                }
+            });
         }
     }
+}
+
+fn strip_status_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with(AGENTIC_STATUS_PREFIX))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Stateful SSE frame rewriter for Anthropic `/v1/messages` streams.
+///
+/// Allows `agentic-os` to open a valid `message_start` + `thinking` block at `index: 0`
+/// immediately at `t = 0` (so Claude Code, `omp`, `pi`, and `crush` show live routing
+/// feedback right away while vLLM prefills), and then seamlessly splice the real upstream
+/// Anthropic SSE stream onto it:
+/// - Absorbs upstream's duplicate `message_start`.
+/// - If upstream's first content block is `thinking`, merges its deltas directly into
+///   block `0` (index offset `0`) for one seamless thinking block.
+/// - If upstream's first content block is `text` / `tool_use` / other, closes block `0`
+///   with `content_block_stop` and shifts all upstream block indices by `+1`.
+pub struct AnthropicStreamRewriter {
+    buffer: Vec<u8>,
+    preamble_block_open: bool,
+    saw_first_upstream_block: bool,
+    index_offset: u64,
+}
+
+impl Default for AnthropicStreamRewriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnthropicStreamRewriter {
+    pub fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            preamble_block_open: false,
+            saw_first_upstream_block: false,
+            index_offset: 0,
+        }
+    }
+
+    /// Emit the initial Anthropic `message_start` + `content_block_start(thinking, 0)`
+    /// + `content_block_delta(thinking_delta, 0)` frames immediately on stream open.
+    pub fn emit_preamble(&mut self, meta: &StreamFeedbackMeta) -> Bytes {
+        self.preamble_block_open = true;
+        let msg_id = format!("msg_agentic_{}", Uuid::new_v4().simple());
+        let input_tokens = meta.estimated_prompt_tokens.unwrap_or(0);
+        let msg_start = json!({
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": meta.model,
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": 0
+                }
+            }
+        });
+        let block_start = json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "thinking",
+                "thinking": ""
+            }
+        });
+        let block_delta = json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+                "type": "thinking_delta",
+                "thinking": meta.status_line()
+            }
+        });
+        let out = format!(
+            "event: message_start\ndata: {msg_start}\n\nevent: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {block_delta}\n\n"
+        );
+        Bytes::from(out)
+    }
+
+    /// Push raw upstream bytes and return rewritten complete SSE frames ready to yield.
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        self.buffer.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some((end_idx, sep_len)) = find_sse_frame_boundary(&self.buffer) {
+            let frame_bytes: Vec<u8> = self.buffer.drain(..end_idx + sep_len).collect();
+            let frame = String::from_utf8_lossy(&frame_bytes[..end_idx]);
+            if let Some(rewritten) = self.rewrite_frame(&frame) {
+                if !rewritten.is_empty() {
+                    out.push(Bytes::from(rewritten));
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush any remaining buffered bytes at EOF and close block `0` if still open.
+    pub fn finish(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if !self.buffer.is_empty() {
+            let leftover = std::mem::take(&mut self.buffer);
+            let frame = String::from_utf8_lossy(&leftover);
+            if let Some(rewritten) = self.rewrite_frame(frame.trim_end()) {
+                if !rewritten.is_empty() {
+                    out.push(Bytes::from(rewritten));
+                }
+            }
+        }
+        if self.preamble_block_open {
+            self.preamble_block_open = false;
+            out.push(Bytes::from(
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            ));
+        }
+        out
+    }
+
+    fn rewrite_frame(&mut self, frame: &str) -> Option<String> {
+        let trimmed = frame.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Pass through SSE comments untouched.
+        if trimmed.lines().all(|line| line.starts_with(':')) {
+            return Some(format!("{trimmed}\n\n"));
+        }
+
+        let mut event_name: Option<&str> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+        for line in trimmed.lines() {
+            if let Some(rest) = line.strip_prefix("event:") {
+                event_name = Some(rest.trim());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start());
+            }
+        }
+        if data_lines.is_empty() {
+            return Some(format!("{trimmed}\n\n"));
+        }
+        let data_raw = data_lines.join("\n");
+        let Ok(mut val) = serde_json::from_str::<Value>(&data_raw) else {
+            return Some(format!("{trimmed}\n\n"));
+        };
+        let ev_type = val
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event_name)
+            .unwrap_or("");
+
+        match ev_type {
+            "message_start" => {
+                // Already emitted our synthetic `message_start`; absorb upstream's to
+                // avoid duplicating the SSE message lifecycle.
+                None
+            }
+            "content_block_start" => {
+                let mut prefix = String::new();
+                if !self.saw_first_upstream_block {
+                    self.saw_first_upstream_block = true;
+                    let block_type = val
+                        .pointer("/content_block/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if self.preamble_block_open && block_type == "thinking" {
+                        // Seamlessly merge upstream's thinking block into our open block 0.
+                        // Emit any initial text carried inside `content_block.thinking`, if non-empty.
+                        self.index_offset = 0;
+                        let initial = val
+                            .pointer("/content_block/thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !initial.is_empty() {
+                            let delta = json!({
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "thinking_delta", "thinking": initial}
+                            });
+                            return Some(format!("event: content_block_delta\ndata: {delta}\n\n"));
+                        }
+                        return None;
+                    } else if self.preamble_block_open {
+                        // Upstream starts with text/tool_use: close our thinking block 0 first
+                        // and shift all upstream content block indices by +1.
+                        self.preamble_block_open = false;
+                        self.index_offset = 1;
+                        prefix.push_str(
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        );
+                    }
+                }
+                if self.index_offset > 0 {
+                    if let Some(idx) = val.get("index").and_then(Value::as_u64) {
+                        val["index"] = json!(idx + self.index_offset);
+                    }
+                }
+                Some(format!(
+                    "{prefix}event: content_block_start\ndata: {val}\n\n"
+                ))
+            }
+            "content_block_delta" => {
+                if self.index_offset > 0 {
+                    if let Some(idx) = val.get("index").and_then(Value::as_u64) {
+                        val["index"] = json!(idx + self.index_offset);
+                    }
+                }
+                Some(format!("event: content_block_delta\ndata: {val}\n\n"))
+            }
+            "content_block_stop" => {
+                if let Some(idx) = val.get("index").and_then(Value::as_u64) {
+                    if self.index_offset == 0 && idx == 0 {
+                        self.preamble_block_open = false;
+                    }
+                    if self.index_offset > 0 {
+                        val["index"] = json!(idx + self.index_offset);
+                    }
+                }
+                Some(format!("event: content_block_stop\ndata: {val}\n\n"))
+            }
+            "message_delta" | "message_stop" => {
+                let mut prefix = String::new();
+                if self.preamble_block_open {
+                    self.preamble_block_open = false;
+                    prefix.push_str(
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    );
+                }
+                Some(format!("{prefix}event: {ev_type}\ndata: {val}\n\n"))
+            }
+            _ => {
+                let name = event_name.unwrap_or(ev_type);
+                if name.is_empty() {
+                    Some(format!("data: {val}\n\n"))
+                } else {
+                    Some(format!("event: {name}\ndata: {val}\n\n"))
+                }
+            }
+        }
+    }
+}
+
+fn find_sse_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Compact 1-line escalation note appended to the latest user turn (strict-prefix-safe)
@@ -544,6 +828,136 @@ mod tests {
             "First I will inspect the parser."
         );
         assert!(req["messages"][2].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn strip_agentic_status_cleans_anthropic_thinking_blocks() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "[agentic-os] routed -> glm53-flash (agent, effort=high)\nChecking tests first."
+                        },
+                        {"type": "text", "text": "Done"}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "[agentic-os] routed -> qwen38-flash (fast, effort=low)\n"
+                        },
+                        {"type": "text", "text": "Summary"}
+                    ]
+                }
+            ]
+        });
+
+        strip_agentic_status_from_messages(&mut req);
+
+        assert_eq!(
+            req["messages"][1]["content"][0]["thinking"],
+            "Checking tests first."
+        );
+        // Second assistant message had ONLY the synthetic status block, so that block is removed.
+        let blocks = req["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+    }
+
+    #[test]
+    fn anthropic_rewriter_merges_seamlessly_when_upstream_starts_with_thinking() {
+        let meta = StreamFeedbackMeta {
+            backend_id: "glm53-flash".to_string(),
+            model: "zai-org/GLM-5.3-Flash".to_string(),
+            role: "agent".to_string(),
+            effort: "high".to_string(),
+            prefix_mode: "strict".to_string(),
+            escalated: false,
+            escalation_reason: None,
+            estimated_prompt_tokens: Some(4200),
+            emit_reasoning_status: true,
+        };
+        let mut rw = AnthropicStreamRewriter::new();
+        let mut collected = String::new();
+        collected.push_str(&String::from_utf8(rw.emit_preamble(&meta).to_vec()).unwrap());
+
+        // Fragment upstream events across arbitrary byte boundaries.
+        let upstream = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_up\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"real thought\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        for chunk in upstream.as_bytes().chunks(19) {
+            for frame in rw.push_chunk(chunk) {
+                collected.push_str(&String::from_utf8(frame.to_vec()).unwrap());
+            }
+        }
+        for frame in rw.finish() {
+            collected.push_str(&String::from_utf8(frame.to_vec()).unwrap());
+        }
+
+        // Only ONE message_start, ONE thinking content_block_start(0), and text stays at index 1.
+        assert_eq!(collected.matches("event: message_start").count(), 1);
+        assert_eq!(collected.matches("\"type\":\"thinking\"").count(), 1);
+        assert!(collected.contains("[agentic-os] routed -> glm53-flash"));
+        assert!(collected.contains("real thought"));
+        let events: Vec<Value> = collected
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .collect();
+        let text_start = events
+            .iter()
+            .find(|v| v["type"] == "content_block_start" && v["content_block"]["type"] == "text")
+            .expect("text content_block_start present");
+        assert_eq!(text_start["index"], 1);
+    }
+
+    #[test]
+    fn anthropic_rewriter_closes_block_zero_and_shifts_indices_when_upstream_starts_with_text() {
+        let meta = StreamFeedbackMeta {
+            backend_id: "qwen38-flash".to_string(),
+            model: "Qwen/Qwen3.8-Flash-Next".to_string(),
+            role: "fast".to_string(),
+            effort: "low".to_string(),
+            prefix_mode: "strict".to_string(),
+            escalated: false,
+            escalation_reason: None,
+            estimated_prompt_tokens: Some(500),
+            emit_reasoning_status: true,
+        };
+        let mut rw = AnthropicStreamRewriter::new();
+        let mut collected = String::new();
+        collected.push_str(&String::from_utf8(rw.emit_preamble(&meta).to_vec()).unwrap());
+
+        let upstream = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_up\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"direct answer\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        for frame in rw.push_chunk(upstream.as_bytes()) {
+            collected.push_str(&String::from_utf8(frame.to_vec()).unwrap());
+        }
+        for frame in rw.finish() {
+            collected.push_str(&String::from_utf8(frame.to_vec()).unwrap());
+        }
+
+        assert_eq!(collected.matches("event: message_start").count(), 1);
+        assert!(collected.contains("{\"type\":\"content_block_stop\",\"index\":0}"));
+        assert!(collected.contains("\"index\":1") && collected.contains("direct answer"));
     }
 
     #[test]
