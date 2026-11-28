@@ -326,6 +326,13 @@ impl ActiveRequestGuard {
     }
 
     pub fn complete(mut self, detail: Option<String>) {
+        self.complete_ref(detail);
+    }
+
+    pub fn complete_ref(&mut self, detail: Option<String>) {
+        if self.finished {
+            return;
+        }
         self.finished = true;
         self.hub
             .finish_request(self.request_id, "completed", detail);
@@ -398,6 +405,17 @@ impl StreamFeedbackMeta {
             self.backend_id, self.role, self.effort, tok_part, esc_part
         )
     }
+
+    pub fn prefill_progress_line(&self, elapsed_secs: u64) -> String {
+        let tok_part = self
+            .estimated_prompt_tokens
+            .map(|t| format!(", ~{t} tok"))
+            .unwrap_or_default();
+        format!(
+            "{AGENTIC_STATUS_PREFIX} prefilling on {} ({elapsed_secs}s elapsed{tok_part})...\n",
+            self.backend_id
+        )
+    }
 }
 
 fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
@@ -425,12 +443,116 @@ pub fn format_openai_reasoning_status_chunk(model: &str, text: &str) -> Bytes {
         "choices": [{
             "index": 0,
             "delta": {
+                "role": "assistant",
                 "reasoning_content": text
             },
             "finish_reason": null
         }]
     });
     Bytes::from(format!("data: {payload}\n\n"))
+}
+
+/// Returns true only when an OpenAI SSE chunk carries an actual generated token
+/// (`content`, `reasoning_content`, `reasoning`, or `tool_calls`) — ignoring
+/// empty role-only header frames like `delta: {"role": "assistant"}` that
+/// TensorFold/vLLM may flush while prompt prefill is still running.
+pub fn openai_sse_chunk_has_model_token(chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let Some(choices) = val.get("choices").and_then(Value::as_array) else {
+            continue;
+        };
+        for choice in choices {
+            let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+                continue;
+            };
+            for field in ["content", "reasoning_content", "reasoning"] {
+                if delta
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return true;
+                }
+            }
+            if delta
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when an OpenAI SSE chunk contains the terminal `data: [DONE]` marker.
+pub fn openai_sse_chunk_is_done(chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("data:")
+            .is_some_and(|rest| rest.trim() == "[DONE]")
+    })
+}
+
+/// Returns true when an Anthropic SSE chunk carries actual model output
+/// (`content_block_delta` or a `tool_use` / non-empty `content_block_start`).
+pub fn anthropic_sse_chunk_has_model_token(chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        match val.get("type").and_then(Value::as_str) {
+            Some("content_block_delta") => return true,
+            Some("content_block_start") => {
+                if val.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use") {
+                    return true;
+                }
+                for key in ["/content_block/text", "/content_block/thinking"] {
+                    if val
+                        .pointer(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns true when an Anthropic SSE chunk contains `message_stop`.
+pub fn anthropic_sse_chunk_is_done(chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "event: message_stop"
+            || trimmed
+                .strip_prefix("data:")
+                .and_then(|rest| serde_json::from_str::<Value>(rest.trim()).ok())
+                .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+                .as_deref()
+                == Some("message_stop")
+    })
 }
 
 /// W3C SSE comment heartbeat — ignored by OpenAI/Anthropic SDK parsers in `omp`, `pi`,
@@ -584,6 +706,25 @@ impl AnthropicStreamRewriter {
             "event: message_start\ndata: {msg_start}\n\nevent: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {block_delta}\n\n"
         );
         Bytes::from(out)
+    }
+
+    /// Emit a visible progress update into the still-open preamble `thinking` block 0
+    /// while upstream prompt prefill is in progress (before any upstream block arrives).
+    pub fn emit_progress(&self, text: &str) -> Option<Bytes> {
+        if !self.preamble_block_open || self.saw_first_upstream_block {
+            return None;
+        }
+        let block_delta = json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+                "type": "thinking_delta",
+                "thinking": text
+            }
+        });
+        Some(Bytes::from(format!(
+            "event: content_block_delta\ndata: {block_delta}\n\n"
+        )))
     }
 
     /// Push raw upstream bytes and return rewritten complete SSE frames ready to yield.
@@ -1041,5 +1182,53 @@ mod tests {
             assert_eq!(hub.snapshot(None).active_count, 1);
         }
         assert_eq!(hub.snapshot(None).active_count, 0);
+    }
+
+    #[test]
+    fn openai_first_token_ignores_empty_role_only_chunk_and_detects_done() {
+        let role_only = br#"data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#;
+        assert!(!openai_sse_chunk_has_model_token(role_only));
+        assert!(!openai_sse_chunk_is_done(role_only));
+
+        let reasoning = br#"data: {"id":"c1","choices":[{"index":0,"delta":{"reasoning_content":"Let"},"finish_reason":null}]}"#;
+        assert!(openai_sse_chunk_has_model_token(reasoning));
+
+        let content = br#"data: {"id":"c1","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":null}]}"#;
+        assert!(openai_sse_chunk_has_model_token(content));
+
+        let done = b"data: [DONE]\n\n";
+        assert!(!openai_sse_chunk_has_model_token(done));
+        assert!(openai_sse_chunk_is_done(done));
+    }
+
+    #[test]
+    fn anthropic_rewriter_emits_prefill_progress_until_first_upstream_block() {
+        let meta = StreamFeedbackMeta {
+            backend_id: "tensorfold-glm205".to_string(),
+            model: "GLM-5.3-Flash".to_string(),
+            role: "fast".to_string(),
+            effort: "high".to_string(),
+            prefix_mode: "strict".to_string(),
+            escalated: false,
+            escalation_reason: None,
+            estimated_prompt_tokens: Some(270_000),
+            emit_reasoning_status: true,
+        };
+        let mut rw = AnthropicStreamRewriter::new();
+        let _ = rw.emit_preamble(&meta);
+
+        let progress = rw
+            .emit_progress(&meta.prefill_progress_line(20))
+            .expect("progress frame while prefilling");
+        let text = String::from_utf8(progress.to_vec()).unwrap();
+        assert!(text.contains(
+            "[agentic-os] prefilling on tensorfold-glm205 (20s elapsed, ~270000 tok)..."
+        ));
+
+        // Once upstream starts a content block, progress ticks stop.
+        let _ = rw.push_chunk(
+            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        );
+        assert!(rw.emit_progress("should not emit").is_none());
     }
 }
