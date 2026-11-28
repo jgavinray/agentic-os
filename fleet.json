@@ -21,6 +21,8 @@
       "max_prompt_len_fraction": 0.75,
       "default_temperature": 0.7,
       "min_temperature": 0.6,
+      "default_top_k": 40,
+      "max_top_k": 56,
       "supports_anthropic_messages": true,
       "enabled": true
     },
@@ -44,6 +46,8 @@
       "max_prompt_len_fraction": 0.75,
       "default_temperature": 0.6,
       "min_temperature": 0.6,
+      "default_top_k": 40,
+      "max_top_k": 56,
       "supports_anthropic_messages": true,
       "enabled": true
     },

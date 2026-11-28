@@ -25,6 +25,8 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_prompt_pool_fraction: None,
                 default_temperature: Some(0.6),
                 min_temperature: None,
+                default_top_k: None,
+                max_top_k: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -45,6 +47,8 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_prompt_pool_fraction: Some(0.20),
                 default_temperature: Some(0.6),
                 min_temperature: Some(0.6),
+                default_top_k: None,
+                max_top_k: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -65,6 +69,8 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_prompt_pool_fraction: None,
                 default_temperature: Some(0.7),
                 min_temperature: Some(0.6),
+                default_top_k: None,
+                max_top_k: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -85,6 +91,8 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_prompt_pool_fraction: None,
                 default_temperature: Some(0.7),
                 min_temperature: Some(0.6),
+                default_top_k: None,
+                max_top_k: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -506,4 +514,58 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
         .unwrap();
     assert_eq!(coder.backend.id, "tensorfold-dsv41-halo1");
     assert_eq!(coder.backend.model, "dsv41");
+}
+
+#[test]
+fn adapter_handles_tensorfold_dsv41_effort_and_anthropic_top_k() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let dsv41 = &cfg.backends[1];
+
+    // OpenAI endpoint on TensorFold dsv41 uses string reasoning_effort, not numeric chat_template_kwargs.
+    let mut openai_req = json!({
+        "model": "dsv41",
+        "messages": [{"role": "user", "content": "patch parser"}]
+    });
+    apply_model_adapter(
+        &mut openai_req,
+        dsv41,
+        ReasoningEffort::High,
+        false,
+        PrefixMode::Strict,
+    );
+    assert_eq!(openai_req["reasoning_effort"], "high");
+    assert!(openai_req.get("chat_template_kwargs").is_none());
+
+    // Anthropic endpoint on TensorFold injects top_k in 1..=56 when temperature > 0.
+    let mut anthropic_req = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    apply_model_adapter(
+        &mut anthropic_req,
+        dsv41,
+        ReasoningEffort::Medium,
+        true,
+        PrefixMode::Strict,
+    );
+    assert_eq!(anthropic_req["model"], "dsv41");
+    assert_eq!(anthropic_req["top_k"], 40);
+    assert!(anthropic_req.get("chat_template_kwargs").is_none());
+
+    // Oversized client top_k gets clamped to 56.
+    let mut clamped_req = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "top_k": 100,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    apply_model_adapter(
+        &mut clamped_req,
+        dsv41,
+        ReasoningEffort::Medium,
+        true,
+        PrefixMode::Strict,
+    );
+    assert_eq!(clamped_req["top_k"], 56);
 }

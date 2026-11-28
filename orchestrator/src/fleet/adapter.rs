@@ -39,6 +39,38 @@ pub fn apply_model_adapter(
         }
     }
 
+    // TensorFold's Anthropic `/v1/messages` sampler requires `top_k` in 1..=56
+    // whenever sampling with temperature > 0 (missing `top_k` is treated as off).
+    if is_anthropic_endpoint {
+        let effective_temp = req
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        if effective_temp > 0.0 {
+            let max_k = backend
+                .max_top_k
+                .or_else(|| (backend.kind == BackendKind::TensorFold).then_some(56));
+            let default_k = backend
+                .default_top_k
+                .or_else(|| (backend.kind == BackendKind::TensorFold).then_some(40));
+            match req.get("top_k").and_then(Value::as_u64) {
+                None | Some(0) => {
+                    if let Some(k) = default_k {
+                        let bounded = max_k.map_or(k, |limit| k.min(limit)).max(1);
+                        req["top_k"] = json!(bounded);
+                    }
+                }
+                Some(existing) => {
+                    if let Some(limit) = max_k {
+                        if existing > u64::from(limit) {
+                            req["top_k"] = json!(limit.max(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Only strip Anthropic extended-thinking fields when forwarding through LiteLLM
     // (which translates them into invalid OpenAI Responses fields). Direct vLLM
     // backends accept native reasoning kwargs cleanly.
@@ -83,31 +115,44 @@ pub fn apply_model_adapter(
             }
         }
         ModelFamily::DeepSeekV41Flash => {
-            // DeepSeek-V4.1-Flash takes `enable_thinking` + numeric `reasoning_effort` (1..100)
-            // in `chat_template_kwargs` on OpenAI chat/completions endpoints.
             // Keep native Anthropic /v1/messages requests strictly Anthropic-shaped.
             if !is_anthropic_endpoint {
-                let (enable_thinking, numeric_effort) = match effort {
-                    ReasoningEffort::Off => (false, None),
-                    ReasoningEffort::Low => (true, Some(25)),
-                    ReasoningEffort::Medium => (true, Some(50)),
-                    ReasoningEffort::High => (true, Some(80)),
-                    ReasoningEffort::Max => (true, Some(100)),
-                };
-                let kwargs = ensure_chat_template_kwargs(req);
-                kwargs.insert("enable_thinking".to_string(), Value::Bool(enable_thinking));
-                if let Some(level) = numeric_effort {
-                    kwargs.insert("reasoning_effort".to_string(), json!(level));
-                }
-                // Remove top-level string `reasoning_effort` if present so the DeepSeek
-                // handler reads the numeric value cleanly from `chat_template_kwargs`.
-                if let Some(obj) = req.as_object_mut() {
-                    if obj
-                        .get("reasoning_effort")
-                        .and_then(Value::as_str)
-                        .is_some()
-                    {
-                        obj.remove("reasoning_effort");
+                if backend.kind == BackendKind::TensorFold {
+                    // TensorFold's OpenAI endpoint expects string `reasoning_effort`
+                    // (`none` | `minimal` | `low` | `medium` | `high` | `xhigh` | `max`).
+                    let tf_effort = match effort {
+                        ReasoningEffort::Off => "none",
+                        ReasoningEffort::Low => "low",
+                        ReasoningEffort::Medium => "medium",
+                        ReasoningEffort::High => "high",
+                        ReasoningEffort::Max => "max",
+                    };
+                    req["reasoning_effort"] = Value::String(tf_effort.to_string());
+                } else {
+                    // vLLM DeepSeek-V4.1 takes `enable_thinking` + numeric `reasoning_effort` (1..100)
+                    // in `chat_template_kwargs`.
+                    let (enable_thinking, numeric_effort) = match effort {
+                        ReasoningEffort::Off => (false, None),
+                        ReasoningEffort::Low => (true, Some(25)),
+                        ReasoningEffort::Medium => (true, Some(50)),
+                        ReasoningEffort::High => (true, Some(80)),
+                        ReasoningEffort::Max => (true, Some(100)),
+                    };
+                    let kwargs = ensure_chat_template_kwargs(req);
+                    kwargs.insert("enable_thinking".to_string(), Value::Bool(enable_thinking));
+                    if let Some(level) = numeric_effort {
+                        kwargs.insert("reasoning_effort".to_string(), json!(level));
+                    }
+                    // Remove top-level string `reasoning_effort` if present so vLLM's DeepSeek
+                    // handler reads the numeric value cleanly from `chat_template_kwargs`.
+                    if let Some(obj) = req.as_object_mut() {
+                        if obj
+                            .get("reasoning_effort")
+                            .and_then(Value::as_str)
+                            .is_some()
+                        {
+                            obj.remove("reasoning_effort");
+                        }
                     }
                 }
             }

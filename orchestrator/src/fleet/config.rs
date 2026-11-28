@@ -249,6 +249,12 @@ pub struct BackendConfig {
     /// Floor for temperature clamping (e.g. 0.6 to avoid temperature=0 TP deadlocks).
     #[serde(default)]
     pub min_temperature: Option<f64>,
+    /// Optional default `top_k` applied on Anthropic `/v1/messages` when sampling with temperature > 0.
+    #[serde(default)]
+    pub default_top_k: Option<u32>,
+    /// Optional upper bound for `top_k` clamping (e.g. 56 for TensorFold's sampler).
+    #[serde(default)]
+    pub max_top_k: Option<u32>,
     #[serde(default)]
     pub supports_anthropic_messages: bool,
     #[serde(default = "default_true")]
