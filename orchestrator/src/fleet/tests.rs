@@ -614,3 +614,135 @@ fn adapter_handles_tensorfold_dsv41_effort_and_anthropic_top_k() {
     );
     assert_eq!(clamped_req["top_k"], 56);
 }
+
+#[test]
+fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "implement feature"}]});
+
+    // 1. Idle: coding (`auto`, Implement) routes to primary worker tensorfold-glm205 (GLM-5.3-Flash).
+    let idle_target = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: None,
+                user_content: "implement feature",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(idle_target.backend.id, "tensorfold-glm205");
+    assert_eq!(idle_target.selection_reason, "fleet_role:coder");
+
+    // 2. Busy: when tensorfold-glm205 has an in-flight request, coding busy-spills to tensorfold-dsv41-halo1.
+    let mut busy_glm = std::collections::HashMap::new();
+    busy_glm.insert("tensorfold-glm205".to_string(), 1);
+    let spilled_tid = Uuid::new_v4();
+    let busy_target = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: Some(spilled_tid),
+                user_content: "implement feature",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &busy_glm,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(busy_target.backend.id, "tensorfold-dsv41-halo1");
+    assert!(
+        busy_target.selection_reason.contains("busy_spillover"),
+        "reason was {}",
+        busy_target.selection_reason
+    );
+
+    // 3. Both equally busy: tie-breaks back to config priority (tensorfold-glm205).
+    let mut both_busy = busy_glm.clone();
+    both_busy.insert("tensorfold-dsv41-halo1".to_string(), 1);
+    let tied_target = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: None,
+                user_content: "implement feature",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &both_busy,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(tied_target.backend.id, "tensorfold-glm205");
+    assert_eq!(tied_target.selection_reason, "fleet_role:coder");
+
+    // 4. Debug/critic prompt always picks tensorfold-dsv41-halo1 even when tensorfold-glm205 is idle.
+    let critic_target = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: None,
+                user_content: "debug deadlock in stream handler",
+                intent: Some(RequestIntent::Debug),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(critic_target.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(critic_target.role, FleetRole::Agent);
+
+    // 5. Escalation off dsv41: if a busy-spilled coding session on dsv41 hits 3 failures,
+    //    it escalates to tensorfold-glm53 (Heavy) rather than staying stuck on dsv41.
+    let three_failures = TrajectorySignals {
+        consecutive_validation_failures: 3,
+        policy_denials: 0,
+        last_failure_signature: Some("cargo_test_fail".to_string()),
+    };
+    let escalated = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: Some(spilled_tid),
+                user_content: "implement feature",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &three_failures,
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(escalated.backend.id, "tensorfold-glm53");
+    assert!(escalated.escalation.break_sticky_affinity);
+}

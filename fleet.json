@@ -40,7 +40,7 @@
         "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       ],
       "family": "deepseek_v41_flash",
-      "roles": ["agent", "critic"],
+      "roles": ["coder", "agent", "critic"],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://100.99.40.19:18080/metrics",
       "max_model_len": 399342,
