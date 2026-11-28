@@ -181,10 +181,12 @@ pub async fn recent_trajectory_signals(
                        'test_result',
                        'compile_result',
                        'lint_result',
-                       'tool_authorization_decision'
+                       'tool_authorization_decision',
+                       'stream_loop_detected',
+                       'assistant_message'
                    )
                  ORDER BY created_at DESC, id DESC
-                 LIMIT 32",
+                 LIMIT 48",
                 &[&sid],
             )
             .await?
@@ -199,10 +201,12 @@ pub async fn recent_trajectory_signals(
                        'test_result',
                        'compile_result',
                        'lint_result',
-                       'tool_authorization_decision'
+                       'tool_authorization_decision',
+                       'stream_loop_detected',
+                       'assistant_message'
                    )
                  ORDER BY created_at DESC, id DESC
-                 LIMIT 32",
+                 LIMIT 48",
                 &[&tid],
             )
             .await?
@@ -230,6 +234,8 @@ pub(crate) fn parse_trajectory_signals(
     let mut consecutive_validation_failures: u32 = 0;
     let mut validation_streak_open = true;
     let mut policy_denials: u32 = 0;
+    let mut degenerate_loops: u32 = 0;
+    let mut loop_streak_open = true;
     let mut last_failure_signature: Option<String> = None;
 
     for (event_type, metadata) in events {
@@ -242,6 +248,32 @@ pub(crate) fn parse_trajectory_signals(
                 .unwrap_or("");
             if matches!(decision, "deny" | "terminate") {
                 policy_denials = policy_denials.saturating_add(1);
+            }
+            continue;
+        }
+
+        if event_type == "stream_loop_detected" {
+            if loop_streak_open {
+                degenerate_loops = degenerate_loops.saturating_add(1);
+                if last_failure_signature.is_none() {
+                    last_failure_signature = metadata
+                        .get("signature")
+                        .or_else(|| metadata.get("kind"))
+                        .or_else(|| metadata.pointer("/payload/signature"))
+                        .or_else(|| metadata.pointer("/payload/kind"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+            continue;
+        }
+
+        if event_type == "assistant_message" {
+            let is_anomaly = metadata.get("stream_loop_anomaly").is_some()
+                || metadata.pointer("/payload/stream_loop_anomaly").is_some();
+            if !is_anomaly {
+                loop_streak_open = false;
             }
             continue;
         }
@@ -277,6 +309,9 @@ pub(crate) fn parse_trajectory_signals(
     crate::fleet::TrajectorySignals {
         consecutive_validation_failures,
         policy_denials,
+        degenerate_loops,
+        repeated_tool_calls: 0,
+        consecutive_tool_errors: 0,
         last_failure_signature,
     }
 }
@@ -312,5 +347,46 @@ mod tests {
             signals.last_failure_signature.as_deref(),
             Some("cargo_test_fail")
         );
+    }
+
+    #[test]
+    fn stream_loop_detected_tracks_streak_and_clears_only_on_healthy_assistant_turn() {
+        // An anomaly-tagged assistant_message does NOT clear the degenerate_loop streak.
+        let active_loop = vec![
+            (
+                "assistant_message".to_string(),
+                json!({"stream_loop_anomaly": {"kind": "degenerate_loop"}}),
+            ),
+            (
+                "stream_loop_detected".to_string(),
+                json!({"kind": "degenerate_loop", "signature": "degenerate_loop:reasoning_block_repeat"}),
+            ),
+            (
+                "test_result".to_string(),
+                json!({"payload": {"success": false, "signature": "cargo_test_fail"}}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&active_loop);
+        assert_eq!(signals.degenerate_loops, 1);
+        assert_eq!(signals.consecutive_validation_failures, 1);
+        assert_eq!(
+            signals.last_failure_signature.as_deref(),
+            Some("degenerate_loop:reasoning_block_repeat")
+        );
+
+        // A newer healthy assistant_message clears degenerate_loops back to 0.
+        let recovered = vec![
+            ("assistant_message".to_string(), json!({"model": "GLM-5.3-EXL3"})),
+            (
+                "assistant_message".to_string(),
+                json!({"stream_loop_anomaly": {"kind": "degenerate_loop"}}),
+            ),
+            (
+                "stream_loop_detected".to_string(),
+                json!({"kind": "degenerate_loop", "signature": "degenerate_loop:reasoning_block_repeat"}),
+            ),
+        ];
+        let cleared = parse_trajectory_signals(&recovered);
+        assert_eq!(cleared.degenerate_loops, 0);
     }
 }

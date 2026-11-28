@@ -11,7 +11,7 @@ pub mod tool_results;
 
 pub(crate) use background::spawn_feature_extraction;
 pub(crate) use context::maybe_write_context_pack_event;
-pub(crate) use exchange::persist_exchange_with_correlation;
+pub(crate) use exchange::{persist_exchange_with_correlation, persist_exchange_with_metadata};
 pub(crate) use request::{begin_trajectory_for_request, persist_request_event};
 pub(crate) use tool_results::capture_tool_results_background;
 

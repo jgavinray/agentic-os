@@ -26,6 +26,7 @@ pub mod litellm;
 pub mod live_status;
 pub mod local_reasoning;
 pub mod logging;
+pub mod loop_guard;
 pub mod migrations;
 pub mod orchestration_policy;
 pub mod prompt_intervention;

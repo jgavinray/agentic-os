@@ -75,6 +75,43 @@ pub fn apply_model_adapter(
         }
     }
 
+    if !is_anthropic_endpoint {
+        let effective_temp = req
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        if effective_temp > 0.0 {
+            if req.get("top_p").is_none() {
+                if let Some(top_p) = backend.default_top_p {
+                    req["top_p"] = json!(top_p);
+                }
+            }
+            if req.get("presence_penalty").is_none() {
+                if let Some(penalty) = backend.default_presence_penalty {
+                    req["presence_penalty"] = json!(penalty);
+                }
+            }
+        }
+    }
+
+    if let Some(cap) = backend.max_output_tokens {
+        if req
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > cap)
+        {
+            req["max_tokens"] = json!(cap);
+        }
+        if !is_anthropic_endpoint
+            && req
+                .get("max_completion_tokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v > cap)
+        {
+            req["max_completion_tokens"] = json!(cap);
+        }
+    }
+
     // Only strip Anthropic extended-thinking fields when forwarding through LiteLLM
     // (which translates them into invalid OpenAI Responses fields). Direct vLLM
     // backends accept native reasoning kwargs cleanly.

@@ -5,19 +5,97 @@ use serde_json::Value;
 
 use crate::handlers_openai_upstream::dispatch_openai_streaming;
 use crate::handlers_stream_persistence::{
-    persist_stream_completion, StreamCompletionPersistence, StreamResponseFormat,
+    persist_stream_completion, persist_stream_loop_event, StreamCompletionPersistence,
+    StreamResponseFormat,
 };
 use crate::live_status::{
-    format_openai_reasoning_status_chunk, format_sse_comment_heartbeat,
-    openai_sse_chunk_has_model_token, openai_sse_chunk_is_done, ActiveRequestGuard,
-    StreamFeedbackMeta,
+    format_openai_loop_abort_chunks, format_openai_reasoning_status_chunk,
+    format_sse_comment_heartbeat, openai_sse_chunk_has_model_token, openai_sse_chunk_is_done,
+    ActiveRequestGuard, StreamFeedbackMeta, AGENTIC_STATUS_PREFIX,
 };
+use crate::loop_guard::{StreamLoopAnomaly, StreamLoopWatchdog};
 use crate::proxy_support::UpstreamEndpoint;
 use crate::sse::extract_token_usage_from_sse;
 use crate::state::AppState;
 use crate::telemetry;
 
 pub(crate) use crate::handlers_anthropic_streaming::handle_streaming_anthropic;
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_openai_stream_completion(
+    state: &AppState,
+    session_id: Option<&str>,
+    repo: &str,
+    trajectory: Option<crate::trajectory::TrajectoryContext>,
+    request_event_id: Option<uuid::Uuid>,
+    correlation_id: Option<uuid::Uuid>,
+    watchdog: &StreamLoopWatchdog,
+    stream_meta: &StreamFeedbackMeta,
+    stream_metrics: &mut telemetry::StreamTracker,
+    stream_finalizer: &crate::litellm::LiteLlmCallFinalizer,
+    first_token_at: Option<std::time::Instant>,
+    live_guard: &mut ActiveRequestGuard,
+    data: &[u8],
+) -> Option<StreamLoopAnomaly> {
+    let raw = String::from_utf8_lossy(data);
+    let counters = crate::litellm::provider_counters_from_sse(&raw);
+    let stop_reason = crate::sse::optional_stop_reason_from_sse(&raw);
+    let mut done_finalizer = stream_finalizer.clone();
+    done_finalizer.attempt_mut().first_token_at = first_token_at;
+    done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
+
+    if watchdog.is_empty_length_truncation(stop_reason.as_deref()) {
+        let reason = stop_reason.as_deref().unwrap_or("length");
+        let anomaly = StreamLoopAnomaly {
+            kind: "empty_length_truncation".to_string(),
+            backend_id: stream_meta.backend_id.clone(),
+            model: stream_meta.model.clone(),
+            reason: reason.to_string(),
+            signature: "empty_length_truncation".to_string(),
+            detail: format!(
+                "stream ended with stop_reason={reason} and 0 content/tool_call tokens after {} reasoning chars",
+                watchdog.reasoning_chars()
+            ),
+            reasoning_chars: watchdog.reasoning_chars(),
+            content_chars: watchdog.content_chars(),
+        };
+        tracing::warn!(
+            backend_id = %anomaly.backend_id,
+            model = %anomaly.model,
+            reason = %anomaly.reason,
+            reasoning_chars = anomaly.reasoning_chars,
+            "detected empty length-truncated stream; recording loop escalation signal"
+        );
+        persist_stream_loop_event(
+            state,
+            session_id,
+            repo,
+            trajectory,
+            request_event_id,
+            correlation_id,
+            &anomaly,
+        )
+        .await;
+        stream_metrics.fail("empty_length_truncation");
+        done_finalizer
+            .finalize(
+                crate::litellm::TerminalStatus::Cancelled,
+                Some("empty_length_truncation"),
+                Some(&anomaly.detail),
+                counters,
+            )
+            .await;
+        live_guard.fail_ref(Some("empty_length_truncation".to_string()));
+        Some(anomaly)
+    } else {
+        stream_metrics.finish();
+        done_finalizer
+            .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
+            .await;
+        live_guard.complete_ref(Some("ok".to_string()));
+        None
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_streaming(
@@ -53,17 +131,24 @@ pub(crate) async fn handle_streaming(
     let started = dispatch.started;
 
     let bytes_stream = upstream.bytes_stream();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(Vec<u8>, Option<StreamLoopAnomaly>)>();
     let accumulated = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let acc_clone = accumulated.clone();
     let mut stream_finalizer = finalizer;
     let observation_attempt = stream_finalizer.attempt().clone();
     let heartbeat_interval_ms = state.stream_heartbeat_interval_ms;
     let stream_meta = feedback_meta.clone();
+    let stream_state = state.clone();
+    let stream_session_id = session_id.clone();
+    let stream_repo = repo.clone();
+    let stream_trajectory = trajectory;
+    let stream_request_event_id = request_event_id;
+    let stream_correlation_id = correlation_id;
 
     let tapped = async_stream::stream! {
         tokio::pin!(bytes_stream);
         let mut stream_metrics = telemetry::StreamTracker::new("chat_completions", started);
+        let mut watchdog = StreamLoopWatchdog::new();
         let mut tx_opt = Some(done_tx);
         let mut first_seen = false;
         let mut first_token_at = None;
@@ -102,25 +187,99 @@ pub(crate) async fn handle_streaming(
                                 live_guard.mark_first_token();
                             }
                             if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
+                            if let Some(detection) = watchdog.ingest_openai_sse_chunk(&b) {
+                                finalized = true;
+                                let anomaly = StreamLoopAnomaly {
+                                    kind: "degenerate_loop".to_string(),
+                                    backend_id: stream_meta.backend_id.clone(),
+                                    model: stream_meta.model.clone(),
+                                    reason: detection.reason.clone(),
+                                    signature: detection.signature.clone(),
+                                    detail: detection.detail.clone(),
+                                    reasoning_chars: watchdog.reasoning_chars(),
+                                    content_chars: watchdog.content_chars(),
+                                };
+                                tracing::warn!(
+                                    backend_id = %anomaly.backend_id,
+                                    model = %anomaly.model,
+                                    reason = %anomaly.reason,
+                                    signature = %anomaly.signature,
+                                    detail = %anomaly.detail,
+                                    "aborting stream on degenerate repetition loop"
+                                );
+                                persist_stream_loop_event(
+                                    &stream_state,
+                                    stream_session_id.as_deref(),
+                                    &stream_repo,
+                                    stream_trajectory,
+                                    stream_request_event_id,
+                                    stream_correlation_id,
+                                    &anomaly,
+                                )
+                                .await;
+                                stream_metrics.fail("degenerate_loop");
+                                let data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
+                                let raw = String::from_utf8_lossy(&data);
+                                let counters = crate::litellm::provider_counters_from_sse(&raw);
+                                let mut abort_finalizer = stream_finalizer.clone();
+                                abort_finalizer.attempt_mut().first_token_at = first_token_at;
+                                abort_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
+                                abort_finalizer
+                                    .finalize(
+                                        crate::litellm::TerminalStatus::Cancelled,
+                                        Some("degenerate_loop"),
+                                        Some(&anomaly.detail),
+                                        counters,
+                                    )
+                                    .await;
+                                live_guard.fail_ref(Some(format!("degenerate_loop:{}", anomaly.reason)));
+                                if let Some(tx) = tx_opt.take() {
+                                    let _ = tx.send((data, Some(anomaly.clone())));
+                                }
+                                let notice = format!(
+                                    "\n\n{AGENTIC_STATUS_PREFIX} aborted degenerate {} loop on {} ({}); next turn will escalate off this backend.\n",
+                                    detection.channel, stream_meta.backend_id, detection.reason
+                                );
+                                if stream_meta.emit_reasoning_status {
+                                    yield Ok::<Bytes, std::io::Error>(format_openai_reasoning_status_chunk(
+                                        &stream_meta.model,
+                                        &format!(
+                                            "{AGENTIC_STATUS_PREFIX} aborted degenerate {} loop on {} ({})\n",
+                                            detection.channel, stream_meta.backend_id, detection.reason
+                                        ),
+                                    ));
+                                }
+                                yield Ok::<Bytes, std::io::Error>(format_openai_loop_abort_chunks(
+                                    &stream_meta.model,
+                                    &notice,
+                                ));
+                                break;
+                            }
                             let saw_done = openai_sse_chunk_is_done(&b);
                             if saw_done && !finalized {
                                 // Finalize BEFORE yielding `[DONE]` because clients like `omp`
                                 // close the HTTP stream immediately upon receiving `[DONE]`,
                                 // dropping this generator before any post-yield code can run.
                                 finalized = true;
-                                stream_metrics.finish();
                                 let data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
-                                let raw = String::from_utf8_lossy(&data);
-                                let counters = crate::litellm::provider_counters_from_sse(&raw);
-                                let mut done_finalizer = stream_finalizer.clone();
-                                done_finalizer.attempt_mut().first_token_at = first_token_at;
-                                done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
-                                done_finalizer
-                                    .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
-                                    .await;
-                                live_guard.complete_ref(Some("ok".to_string()));
+                                let anomaly = finalize_openai_stream_completion(
+                                    &stream_state,
+                                    stream_session_id.as_deref(),
+                                    &stream_repo,
+                                    stream_trajectory,
+                                    stream_request_event_id,
+                                    stream_correlation_id,
+                                    &watchdog,
+                                    &stream_meta,
+                                    &mut stream_metrics,
+                                    &stream_finalizer,
+                                    first_token_at,
+                                    &mut live_guard,
+                                    &data,
+                                )
+                                .await;
                                 if let Some(tx) = tx_opt.take() {
-                                    let _ = tx.send(data);
+                                    let _ = tx.send((data, anomaly));
                                 }
                                 yield Ok::<Bytes, std::io::Error>(b);
                                 break;
@@ -170,26 +329,32 @@ pub(crate) async fn handle_streaming(
             }
         }
         if !finalized {
-            stream_metrics.finish();
             let data = acc_clone.lock().map(|g| g.clone()).unwrap_or_default();
-            let raw = String::from_utf8_lossy(&data);
-            let counters = crate::litellm::provider_counters_from_sse(&raw);
-            let mut done_finalizer = stream_finalizer.clone();
-            done_finalizer.attempt_mut().first_token_at = first_token_at;
-            done_finalizer.attempt_mut().completed_at = Some(std::time::Instant::now());
-            done_finalizer
-                .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
-                .await;
-            live_guard.complete(Some("ok".to_string()));
+            let anomaly = finalize_openai_stream_completion(
+                &stream_state,
+                stream_session_id.as_deref(),
+                &stream_repo,
+                stream_trajectory,
+                stream_request_event_id,
+                stream_correlation_id,
+                &watchdog,
+                &stream_meta,
+                &mut stream_metrics,
+                &stream_finalizer,
+                first_token_at,
+                &mut live_guard,
+                &data,
+            )
+            .await;
             if let Some(tx) = tx_opt.take() {
-                let _ = tx.send(data);
+                let _ = tx.send((data, anomaly));
             }
         }
     };
 
     let state_bg = state.clone();
     tokio::spawn(async move {
-        if let Ok(raw_bytes) = done_rx.await {
+        if let Ok((raw_bytes, loop_anomaly)) = done_rx.await {
             let raw = String::from_utf8_lossy(&raw_bytes);
             let usage = extract_token_usage_from_sse(&raw);
             let provider_cache = crate::litellm::provider_counters_from_sse(&raw);
@@ -222,6 +387,7 @@ pub(crate) async fn handle_streaming(
                 request_event_id,
                 context_pack_id,
                 started,
+                loop_anomaly,
             })
             .await;
         }
