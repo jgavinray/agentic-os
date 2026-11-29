@@ -45,6 +45,7 @@ pub struct StartupConfig {
     pub fleet_config: crate::fleet::FleetConfig,
     pub stream_heartbeat_interval_ms: u64,
     pub stream_status_in_reasoning: bool,
+    pub typesafe_config: Option<crate::typesafe_judge::TypeSafeConfig>,
 }
 
 pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
@@ -154,6 +155,7 @@ pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
             "STREAM_STATUS_IN_REASONING",
             !fleet_config.is_empty(),
         ),
+        typesafe_config: crate::typesafe_judge::TypeSafeConfig::from_env(),
         fleet_config,
     })
 }

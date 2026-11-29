@@ -132,6 +132,35 @@ pub async fn messages(
             });
     let msg_loop = crate::loop_guard::detect_message_history_loop(&payload, true);
     trajectory_signals.merge_message_loop(&msg_loop);
+    if let Some(judge) = state.typesafe_judge.as_ref() {
+        if judge.should_run_pre_route(&repo, &payload, true, &trajectory_signals) {
+            match judge
+                .evaluate_pre_route(
+                    state.capture_pool.as_ref(),
+                    crate::typesafe_judge::PreRouteContext {
+                        exchange_id: capture.exchange_id,
+                        session_id: session_id.as_deref(),
+                        trajectory_id: active_trajectory_id,
+                        repo: &repo,
+                        task: &task,
+                        endpoint: "messages",
+                        payload: &payload,
+                        user_content: &user_content,
+                        is_anthropic: true,
+                    },
+                )
+                .await
+            {
+                Ok(decision) if !judge.pre_route_shadow_only() => {
+                    trajectory_signals.merge_judge_signals(decision.signals);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(repo = %repo, "typesafe pre-route failed; continuing with deterministic router: {e}");
+                }
+            }
+        }
+    }
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
     let sticky_key =
         crate::proxy_support::conversation_sticky_key(&payload).or(active_trajectory_id);

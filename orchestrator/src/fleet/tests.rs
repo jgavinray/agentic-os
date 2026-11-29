@@ -935,3 +935,77 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     assert_eq!(tc_esc.effort, ReasoningEffort::High);
     assert!(tc_esc.escalation.break_sticky_affinity);
 }
+
+#[test]
+fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "It sounds like you have entire scopes of work that need to be completed"}]});
+    let tid = Uuid::new_v4();
+    router.pin_sticky(tid, "tensorfold-glm205");
+
+    // 1. Implementation task pinned on glm205 with dissatisfied user + failing tools
+    //    escalates off glm205 to critic/agent tier (dsv41) with High effort.
+    let mut signals = TrajectorySignals::default();
+    signals.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Coder),
+        high_risk_domain: false,
+        user_dissatisfied: true,
+        tools_failing: true,
+        assistant_stalled: false,
+        unverified_completion_claim: false,
+        summary: Some("user_dissatisfied+tools_failing".to_string()),
+    });
+
+    let escalated = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content: "It sounds like you have entire scopes of work that need to be completed",
+            intent: None,
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &signals,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(escalated.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(escalated.effort, ReasoningEffort::High);
+    assert!(escalated.escalation.break_sticky_affinity);
+    assert!(escalated
+        .escalation
+        .reason
+        .contains("typesafe_dissatisfied_with_failing_tools"));
+
+    // 2. Debugging task already at Agent tier with dissatisfied user + failing tools
+    //    escalates further to Heavy (tensorfold-glm53).
+    let tid_heavy = Uuid::new_v4();
+    router.pin_sticky(tid_heavy, "tensorfold-dsv41-halo1");
+    let mut heavy_signals = TrajectorySignals::default();
+    heavy_signals.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Agent),
+        user_dissatisfied: true,
+        tools_failing: true,
+        ..Default::default()
+    });
+    let heavy = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid_heavy),
+            user_content: "It sounds like you have entire scopes of work that need to be completed",
+            intent: None,
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &heavy_signals,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(heavy.backend.id, "tensorfold-glm53");
+}

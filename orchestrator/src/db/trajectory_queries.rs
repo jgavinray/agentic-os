@@ -183,7 +183,8 @@ pub async fn recent_trajectory_signals(
                        'lint_result',
                        'tool_authorization_decision',
                        'stream_loop_detected',
-                       'assistant_message'
+                       'assistant_message',
+                       'typesafe_post_turn_judgment'
                    )
                  ORDER BY created_at DESC, id DESC
                  LIMIT 48",
@@ -203,7 +204,8 @@ pub async fn recent_trajectory_signals(
                        'lint_result',
                        'tool_authorization_decision',
                        'stream_loop_detected',
-                       'assistant_message'
+                       'assistant_message',
+                       'typesafe_post_turn_judgment'
                    )
                  ORDER BY created_at DESC, id DESC
                  LIMIT 48",
@@ -236,6 +238,8 @@ pub(crate) fn parse_trajectory_signals(
     let mut policy_denials: u32 = 0;
     let mut degenerate_loops: u32 = 0;
     let mut loop_streak_open = true;
+    let mut unverified_claim_open = true;
+    let mut unverified_completion_claim = false;
     let mut last_failure_signature: Option<String> = None;
 
     for (event_type, metadata) in events {
@@ -269,11 +273,32 @@ pub(crate) fn parse_trajectory_signals(
             continue;
         }
 
+        if event_type == "typesafe_post_turn_judgment" {
+            if unverified_claim_open {
+                let flagged = metadata
+                    .get("flag_unverified_completion")
+                    .or_else(|| metadata.pointer("/payload/flag_unverified_completion"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if flagged {
+                    unverified_completion_claim = true;
+                    if last_failure_signature.is_none() {
+                        last_failure_signature =
+                            Some("typesafe_unverified_completion_claim".to_string());
+                    }
+                } else {
+                    unverified_claim_open = false;
+                }
+            }
+            continue;
+        }
+
         if event_type == "assistant_message" {
             let is_anomaly = metadata.get("stream_loop_anomaly").is_some()
                 || metadata.pointer("/payload/stream_loop_anomaly").is_some();
             if !is_anomaly {
                 loop_streak_open = false;
+                unverified_claim_open = false;
             }
             continue;
         }
@@ -306,12 +331,23 @@ pub(crate) fn parse_trajectory_signals(
         }
     }
 
+    let judge_signals = if unverified_completion_claim {
+        Some(crate::typesafe_judge::JudgeEscalationSignals {
+            unverified_completion_claim: true,
+            summary: Some("prior turn made unverified completion claim".to_string()),
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
     crate::fleet::TrajectorySignals {
         consecutive_validation_failures,
         policy_denials,
         degenerate_loops,
         repeated_tool_calls: 0,
         consecutive_tool_errors: 0,
+        judge_signals,
         last_failure_signature,
     }
 }
@@ -388,5 +424,32 @@ mod tests {
         ];
         let cleared = parse_trajectory_signals(&recovered);
         assert_eq!(cleared.degenerate_loops, 0);
+    }
+
+    #[test]
+    fn typesafe_post_turn_unverified_claim_triggers_until_next_healthy_turn() {
+        let flagged = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"flag_unverified_completion": true, "unverified_completion_claim": 0.91}),
+            ),
+            ("assistant_message".to_string(), json!({"model": "GLM-5.3-Flash"})),
+        ];
+        let signals = parse_trajectory_signals(&flagged);
+        assert!(signals
+            .judge_signals
+            .as_ref()
+            .is_some_and(|j| j.unverified_completion_claim));
+
+        // Once a subsequent assistant turn completes cleanly, unverified claim clears.
+        let cleared = vec![
+            ("assistant_message".to_string(), json!({"model": "dsv41"})),
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"flag_unverified_completion": true}),
+            ),
+        ];
+        let after = parse_trajectory_signals(&cleared);
+        assert!(after.judge_signals.is_none());
     }
 }
