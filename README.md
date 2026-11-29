@@ -92,6 +92,7 @@ Set `TOOL_MEDIATION_ENABLED=true` to enable deterministic tool-menu shaping on p
 Operational procedures live in [docs/OPERATIONS.md](docs/OPERATIONS.md). Highlights:
 
 - Exactly one orchestrator process may own a Postgres database.
+- Lean single-node deployments (`compose.lean.yaml`) run Postgres + Orchestrator only with `network_mode: host`, persisting both `agentstack` and `agentstack_capture` to physical disk under `./data/postgres`.
 - Schema migrations are embedded in `orchestrator/migrations/`.
 - Request classification backfill runs automatically as a startup gate before feature extraction and traffic serving.
 - Feature extraction bootstrap and feature-record rebuild run automatically as a startup gate before traffic.
@@ -99,7 +100,7 @@ Operational procedures live in [docs/OPERATIONS.md](docs/OPERATIONS.md). Highlig
 - Feature extraction backfill can also be run manually with `orchestrator-maint extract-features` for dry-runs or scoped repair.
 - Harness feedback quarantine can be repaired with `orchestrator-maint classify-harness-feedback`.
 - Request classification can be inserted with `orchestrator-maint classify-requests` and repaired with `orchestrator-maint classify-requests --repair`; route/risk summaries are available with `orchestrator-maint request-classification-report`.
-- Backups run with `scripts/backup.sh`; restores run with `scripts/restore.sh`.
+- Backups run with `scripts/backup.sh` (pass `COMPOSE="docker compose -f compose.lean.yaml"` for lean stacks; dumps both `agentstack` and `agentstack_capture`); restores run with `scripts/restore.sh`.
 - Metrics are documented in [docs/METRICS.md](docs/METRICS.md), with a dashboard at [docs/grafana/agentic-os.json](docs/grafana/agentic-os.json).
 
 ### Adding A Migration

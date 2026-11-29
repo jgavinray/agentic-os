@@ -6,6 +6,30 @@ Exactly one orchestrator process may own a given Postgres database. Startup acqu
 
 Postgres, Qdrant, LiteLLM, and the local llama.cpp summarizer can run as ordinary single-node services. The in-process context cache, summarizer loop, and startup migration runner are intentionally not distributed.
 
+## Lean Deployment & Physical Storage
+
+`compose.lean.yaml` runs only **Postgres (`agent-postgres`)** and the **Orchestrator (`agentic-os-orchestrator`)** with `network_mode: host` so the orchestrator can reach LAN and Tailscale-hosted model backends directly via `fleet.json` without Qdrant, LiteLLM, ONNX embeddings, or the llama.cpp summarizer sidecar.
+
+```bash
+docker compose -f compose.lean.yaml up -d --build
+```
+
+All durable state is stored on the host filesystem via a read-write bind mount:
+
+- **Host path:** `./data/postgres` → container path `/var/lib/postgresql/data` (declared in both `compose.lean.yaml` and `compose.yaml`). On `hyper01`, this lives at `~/dev/agentic-os/data/postgres` on the physical NVMe root volume and survives image rebuilds, container recreation, and `docker compose down`.
+- **Two databases live inside `./data/postgres`:**
+  - `agentstack`: operational memory and telemetry (`agent_events`, `litellm_call_ledger`, `agent_request_classifications`, `agent_feature_records`, `agent_orchestration_policies`, `vllm_cache_observations`, `token_usage`, `agent_sessions`).
+  - `agentstack_capture`: lossless raw wire/judgment capture (`raw_http_exchanges`, `prompt_interventions`, `tool_mediation_decisions`, `trajectory_edit_targets`, `typesafe_judgments`).
+- **Disk growth note:** `raw_http_exchanges` stores full request, forwarded request, and raw SSE response payloads on every turn (~0.8 MB/turn on ~200k-token coding sessions). Monitor free disk space periodically or archive older rows once trajectories have been exported.
+
+## TypeSafe System One Judge (Jev)
+
+When `TYPESAFE_API_KEY` is configured, the orchestrator optionally calls TypeSafe Jev (`POST https://api.typesafe.ai/v1/systemone`, default model `jev-latest`) while keeping all final routing and escalation truth-table decisions in deterministic Rust code (`orchestrator/src/typesafe_judge/`):
+
+- **Pre-route gate (low-latency):** Runs only on new real user turns, turns with existing error/loop warnings, or every 6th assistant tool hop (`TYPESAFE_PRE_ROUTE_ENABLED=true`). Evaluates atomic `task_kind`, `high_risk_domain`, `user_dissatisfied_or_correcting`, `recent_tools_failing_or_unreliable`, and `assistant_stalled` questions over a redacted sliding window. API timeouts/errors fail open to the deterministic fleet router (`TYPESAFE_PRE_ROUTE_SHADOW_ONLY=true` logs judgments without influencing routing).
+- **Async post-turn flywheel labeler:** Runs out-of-band after stream completion (`TYPESAFE_POST_TURN_ENABLED=true`, zero added request latency) to label `turn_outcome`, `verification_passed`, and `unverified_completion_claim`. Unverified completion claims persist a `typesafe_post_turn_judgment` event so the next turn automatically escalates to a critic or heavier backend.
+- **Full audit capture:** Every call (including errors and redacted `state` + `questions` + raw calibrated probabilities) is persisted in `agentstack_capture.typesafe_judgments` for performance metrics and accuracy auditing. Leaving `TYPESAFE_API_KEY` unset/empty disables all external calls completely.
+
 ## Summarizer
 
 The summarizer ticks every 60 seconds when `SUMMARIZER_ENABLED=true`. It scans for sessions with enough unsummarized source events, locks each session/target level with a Postgres advisory lock, writes summary events, and marks source events summarized. Candidate sessions are summarized serially so background summarization cannot spawn an unbounded burst of model calls.
@@ -136,14 +160,24 @@ New events do not require this CLI. The live orchestrator annotates new event me
 
 ## Backup And Restore
 
-Run `scripts/backup.sh` against a live stack. It writes a timestamped tarball to `./backups` unless `BACKUP_DIR` is set. The tarball contains a Postgres dump and a Qdrant collection snapshot.
+Run `scripts/backup.sh` against a live stack. It writes a timestamped tarball to `./backups` unless `BACKUP_DIR` is set. The tarball contains Postgres SQL dumps for `agentstack` and (whenever present) `agentstack_capture`, plus a Qdrant collection snapshot when Qdrant is reachable.
 
-Restore with `scripts/restore.sh ./backups/<file>.tar.gz` against a running or freshly started stack. The restore script verifies the archive structure, recreates the Postgres public schema, restores the SQL dump, uploads the Qdrant snapshot, and verifies both stores are queryable.
+In lean deployments (`compose.lean.yaml`, where Qdrant is not running), pass `COMPOSE="docker compose -f compose.lean.yaml"` and let `INCLUDE_QDRANT=auto` (default) skip the Qdrant snapshot automatically:
 
-Recommended cron entry:
+```bash
+COMPOSE="docker compose -f compose.lean.yaml" ./scripts/backup.sh
+```
+
+Restore with `scripts/restore.sh ./backups/<file>.tar.gz` against a running or freshly started stack (using the same `COMPOSE` override for lean stacks). The restore script verifies the archive structure, recreates the Postgres `public` schemas, restores `agentstack` and (when present in the archive) `agentstack_capture`, uploads the Qdrant snapshot if present, and verifies the restored tables.
+
+Recommended cron entries:
 
 ```cron
+# Full Compose stack
 17 * * * * cd /path/to/agentic-os && BACKUP_DIR=/path/to/agentic-os/backups ./scripts/backup.sh >> ./backups/backup.log 2>&1
+
+# Lean Compose stack (e.g. hyper01)
+17 * * * * cd /path/to/agentic-os && COMPOSE="docker compose -f compose.lean.yaml" BACKUP_DIR=/path/to/agentic-os/backups ./scripts/backup.sh >> ./backups/backup.log 2>&1
 ```
 
 Round-trip procedure:
@@ -178,13 +212,30 @@ Required:
 | Variable | Purpose |
 | --- | --- |
 | `DATABASE_URL` | Postgres connection string. |
-| `QDRANT_URL` | Qdrant base URL. |
-| `LITELLM_URL` | LiteLLM base URL including `/v1`. |
-| `LITELLM_KEY` | LiteLLM API key. |
-| `LITELLM_SALT_KEY` | LiteLLM salt key. |
-| `EMBED_MODEL_PATH` | Local ONNX embedder directory. |
+| `QDRANT_URL` | Qdrant base URL (optional in lean / Postgres-FTS-only mode). |
+| `LITELLM_URL` | LiteLLM base URL including `/v1` (optional when `FLEET_CONFIG_PATH` / direct fleet is configured). |
+| `LITELLM_KEY` | LiteLLM API key (required when `LITELLM_URL` is used). |
+| `LITELLM_SALT_KEY` | LiteLLM salt key (required when running the LiteLLM container). |
+| `EMBED_MODEL_PATH` | Local ONNX embedder directory (optional when Qdrant vector recall is disabled). |
 
 Optional:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `FLEET_CONFIG_PATH` | unset | Path to `fleet.json` for direct TensorFold/vLLM/OpenAI routing. |
+| `PREFIX_MODE` | `strict` (when fleet is configured) | `strict` preserves KV prefix cache; `legacy` enables prompt/tool rewriting. |
+| `STREAM_HEARTBEAT_INTERVAL_MS` | `2000` | SSE heartbeat interval during long prefills / slow thinking gaps. |
+| `STREAM_STATUS_IN_REASONING` | `true` (when fleet is configured) | Emits `[agentic-os]` routing & prefill ticks into `reasoning_content` / Anthropic `thinking`. |
+| `TYPESAFE_API_KEY` | unset | Enables optional TypeSafe Jev (`POST /v1/systemone`) escalation & flywheel judgments when set. |
+| `TYPESAFE_BASE_URL` | `https://api.typesafe.ai` | Base URL for the TypeSafe System One API. |
+| `TYPESAFE_MODEL` | `jev-latest` | Model identifier sent to `POST /v1/systemone`. |
+| `TYPESAFE_TIMEOUT_MS` | `800` | Pre-route request timeout in ms (minimum `100`; fails open on error/timeout). |
+| `TYPESAFE_PRE_ROUTE_ENABLED` | `true` | Enables pre-route Jev evaluation on user turns, error/loop signals, and every 6th tool hop. |
+| `TYPESAFE_POST_TURN_ENABLED` | `true` | Enables async post-turn flywheel labeling and unverified-claim detection. |
+| `TYPESAFE_PRE_ROUTE_SHADOW_ONLY` | `false` | Logs pre-route Jev judgments to `typesafe_judgments` without altering routing decisions. |
+| `TYPESAFE_REPO_ALLOWLIST` | unset | Optional comma-separated repo filter for TypeSafe calls (empty allows all repos). |
+| `CAPTURE_POSTGRES_DB` | `agentstack_capture` | Capture database dumped/restored by `scripts/backup.sh` and `scripts/restore.sh`. |
+| `INCLUDE_QDRANT` | `auto` | Controls Qdrant snapshots in `scripts/backup.sh` (`auto`, `true`, `false`). |
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
