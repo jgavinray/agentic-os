@@ -1,6 +1,6 @@
 # agentic-os
 
-A local-first agent observability and orchestration substrate for LLM clients. It provides OpenAI-compatible and Anthropic-compatible proxy endpoints, persistent engineering memory, semantic and full-text recall, automated context packing, deterministic pre-LLM request classification, deterministic tool mediation, summarization, and Anthropic tool-use passthrough through LiteLLM.
+A local-first agent observability and orchestration substrate for LLM clients. It provides OpenAI-compatible and Anthropic-compatible proxy endpoints, direct multi-backend TensorFold/vLLM/OpenAI fleet routing (or LiteLLM passthrough), persistent engineering memory, semantic and full-text recall, automated context packing, deterministic pre-LLM request classification and orchestration policy, deterministic tool mediation, live streaming status/heartbeats, mid-stream repetition loop guards, summarization, and optional TypeSafe System One (`Jev`) + parallel `lfm2d` shadow evaluation.
 
 ## What This Solves
 
@@ -14,19 +14,19 @@ agentic-os makes that workflow observable. It records structured engineering mem
 - It preserves validation outcomes, failure signatures, patches, retries, sampling parameters, and token usage as queryable memory.
 - It reconstructs the lifecycle of a user intent from request through context, request classification, model calls, tools, validations, patches, and final result.
 - It mediates client-provided tools so the model sees safer canonical choices, and clients can ask agentic-os to authorize tool calls before execution.
-- It stays local-first and deliberately avoids learned routing, scoring, graph databases, autonomous retry policy, or prompt-body archival in the capture layer.
+- It stays local-first with deterministic Rust routing/escalation truth tables, while supporting optional opt-in System One classification (`TypeSafe Jev` + parallel local `lfm2d` shadow capture).
 
 ```
-Claude Code / opencode / curl
-             |
-             v
-      Rust orchestrator
-       |       |       |
-       v       v       v
-   Postgres  Qdrant  LiteLLM  llama.cpp summarizer
+Full stack (compose.yaml):
+Claude Code / opencode / omp / curl -> Rust orchestrator -> Postgres, Qdrant, LiteLLM, llama.cpp summarizer
+
+Lean direct-fleet stack (compose.lean.yaml):
+Claude Code / opencode / omp / curl -> Rust orchestrator -> Postgres + direct backends (fleet.json) [+ local lfm2d / TypeSafe Jev]
 ```
 
 ## Quick Start
+
+### Full Stack (Postgres + Qdrant + LiteLLM + Summarizer)
 
 ```bash
 cp .env.example .env
@@ -35,6 +35,17 @@ cp .env.example .env
 
 ./setup-models.sh
 docker compose up -d
+curl localhost:8088/health/ready
+```
+
+### Lean Direct-Fleet Stack (Postgres + Orchestrator)
+
+```bash
+cp .env.example .env
+cp fleet.example.json fleet.json
+# Edit fleet.json with your backend URLs/models (optional: set TYPESAFE_API_KEY in .env).
+
+docker compose -f compose.lean.yaml up -d --build
 curl localhost:8088/health/ready
 ```
 
@@ -58,20 +69,24 @@ All endpoints except health checks require `Authorization: Bearer <key>`.
 | Endpoint | Method | Description |
 | --- | --- | --- |
 | `/health`, `/health/live` | GET | Process liveness. |
-| `/health/ready` | GET | Readiness for Postgres, Qdrant, and LiteLLM. |
-| `/v1/models` | GET | Model list proxied from LiteLLM. |
-| `/v1/chat/completions` | POST | OpenAI-compatible chat completions, streaming or non-streaming, with injected memory context. |
-| `/v1/messages` | POST | Anthropic-compatible messages passthrough with memory context. |
+| `/health/ready` | GET | Readiness for Postgres, enabled fleet backends (or LiteLLM), and Qdrant (when configured). |
+| `/v1/models` | GET | Lists enabled fleet models/metadata when `fleet.json` is active, otherwise proxies LiteLLM. |
+| `/v1/chat/completions` | POST | OpenAI-compatible chat completions, streaming or non-streaming, with policy, fleet routing/escalation, loop guard, and context injection (`legacy` mode) or strict prefix preservation (`strict` mode). |
+| `/v1/messages` | POST | Anthropic-compatible messages passthrough with native Anthropic or translated dispatch, thinking preamble status ticks, and loop guard. |
+| `/v1/messages/count_tokens` | POST | Anthropic-compatible token count estimation for Claude Code clients. |
 | `/v1/validations` | POST | Submit a structured validation report for deterministic execution feedback. |
+| `/tools/authorize` | POST | Authorize a pending tool call before execution and return canonical-tool guidance when denied. |
 | `/sessions/start` | POST | Create an explicit memory session. |
 | `/events/append` | POST | Store a memory event and best-effort vector index it. |
-| `/tools/authorize` | POST | Authorize a pending tool call before execution and return canonical-tool guidance when denied. |
+| `/events/stream` | GET | Live SSE stream of orchestrator routing, prefill progress, escalation, and loop-guard events (filterable by `?repo=`). |
+| `/status/live` | GET | JSON snapshot of active requests and recent live status events (filterable by `?repo=`). |
 | `/context/pack` | POST | Return a layered context pack for a repo/task. |
-| `/cache/stats` | GET | Return context cache size and TTL. |
+| `/context/artifacts` | GET, POST | List or register compiled context artifacts (`?repo=` / `?session_id=`). |
+| `/cache/stats` | GET | Return context cache size, TTL, and `vllm_cache_observations` stats. |
 | `/metrics` | GET | Prometheus exposition format. |
 | `/metrics/json` | GET | Legacy JSON metrics snapshot. |
 | `/summaries/checkpoint` | POST | Store a checkpoint event with next actions/open questions. |
-| `/search` | POST | Semantic Qdrant search over memory. |
+| `/search` | POST | Semantic Qdrant + Postgres FTS search over memory. |
 
 ## Memory Namespaces
 
@@ -124,18 +139,26 @@ Rate limiting applies per API key to `/v1/chat/completions` and `/v1/messages`. 
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATABASE_URL` | required | Postgres connection string. |
-| `QDRANT_URL` | required | Qdrant base URL. |
-| `LITELLM_URL` | required | LiteLLM base URL including `/v1`. |
-| `LITELLM_KEY` | required | LiteLLM API key. |
-| `LITELLM_SALT_KEY` | required | LiteLLM salt key. |
+| `DATABASE_URL` | required | Postgres connection string (`agentstack`). |
+| `CAPTURE_DATABASE_URL` | unset (`agentstack_capture` in Compose) | Isolated Postgres DB for raw HTTP capture (`raw_http_exchanges`) and System One judgments (`typesafe_judgments`). |
+| `QDRANT_URL` | unset (`http://qdrant:6333` in full Compose) | Qdrant base URL. Omit in lean mode for Postgres FTS only. |
+| `LITELLM_URL` | unset (`http://litellm:4000/v1` in full Compose) | LiteLLM base URL including `/v1` (optional when `FLEET_CONFIG_PATH` / `FLEET_CONFIG_JSON` is set). |
+| `LITELLM_KEY` | empty | LiteLLM API key. |
+| `LITELLM_SALT_KEY` | unset | LiteLLM salt key (required when running the LiteLLM container). |
+| `FLEET_CONFIG_PATH` | unset (`./fleet.json` in `.env.example`, `/etc/agentic-os/fleet.json` in `compose.lean.yaml`) | Path to JSON fleet config for direct TensorFold/vLLM/OpenAI routing. |
+| `FLEET_CONFIG_JSON` | unset | Inline JSON alternative to `FLEET_CONFIG_PATH`. |
+| `PREFIX_MODE` | `strict` (with fleet) / `legacy` | `strict` preserves incoming system/prompt/tools byte-for-byte for KV cache hits; `legacy` enables prompt/tool rewriting. |
+| `STARTUP_BACKFILL_BLOCKING` | `false` | Runs startup harness/classification/feature backfills in background so `:8088` binds immediately. |
+| `STREAM_HEARTBEAT_INTERVAL_MS` | `2000` | SSE keepalive / prefill-progress tick interval in ms (minimum `250`). |
+| `STREAM_STATUS_IN_REASONING` | `true` (with fleet) / `false` | Injects `[agentic-os]` routing & ETA ticks into reasoning/thinking streams (stripped on re-entry). |
+| `LITELLM_REQUEST_TIMEOUT_SECS` | `300` (`900` in `compose.lean.yaml`) | Non-streaming upstream HTTP timeout in seconds. |
 | `API_KEYS` | `agent-os,agentic-os` | Semicolon-delimited `token,namespace` entries. |
-| `DEFAULT_MODEL` | `qwen36-35b-heretic` | Canonical model sent to LiteLLM. |
+| `DEFAULT_MODEL` | `qwen36-35b-heretic` (`GLM-5.3-Flash` in `.env.example` / `compose.lean.yaml`) | Canonical fallback model name. |
 | `DEFAULT_TASK` | `engineering` | Task label when no header is present. |
-| `EMBED_MODEL_PATH` | required | Local ONNX embedder path. Compose sets this to `/data/models/embed`. |
+| `EMBED_MODEL_PATH` | unset (`/data/models/embed` in full Compose) | Local ONNX embedder path (optional when Qdrant vector recall is disabled). |
 | `SENTIMENT_MODEL_PATH` | unset | Optional local sentiment model path for negative feedback detection. |
 | `SENTIMENT_THRESHOLD` | `0.70` | Negative feedback classifier threshold when the sentiment model is loaded. |
-| `SUMMARIZER_ENABLED` | `true` | Enables the background summarizer loop. |
+| `SUMMARIZER_ENABLED` | `true` when `SUMMARIZER_BASE_URL` is set, else `false` | Enables the background summarizer loop. |
 | `SUMMARIZER_BASE_URL` | `http://summarizer:8080/v1` in Compose, otherwise `LITELLM_URL` | OpenAI-compatible summarizer endpoint. Compose points this at the local llama.cpp sidecar. |
 | `SUMMARIZER_MODEL` | `DEFAULT_MODEL` outside Compose, `qwen2.5-3b-instruct-q4_k_m` in Compose | Model name sent to the summarizer endpoint. |
 | `SUMMARIZER_KEY` | unset | Optional bearer token for the summarizer endpoint. Not used by the local llama.cpp sidecar. |
@@ -148,6 +171,19 @@ Rate limiting applies per API key to `/v1/chat/completions` and `/v1/messages`. 
 | `SUMMARIZER_CTX_SIZE` | `4096` | Context window for the llama.cpp summarizer service. |
 | `SUMMARIZER_GPU_LAYERS` | `0` | GPU layers for the llama.cpp summarizer service. Set higher when running a GPU image/runtime. |
 | `SUMMARIZER_PARALLEL` | `1` | Concurrent llama.cpp slots for the summarizer service. Keep low to protect foreground work. |
+| `VLLM_METRICS_URL` | unset | Prometheus `/metrics` URL for vLLM/TensorFold prefix-cache observations. |
+| `TYPESAFE_API_KEY` | unset | Opt-in API key enabling TypeSafe System One (`Jev`) pre-route & post-turn judgments. |
+| `TYPESAFE_BASE_URL` | `https://api.typesafe.ai` | Base URL for TypeSafe `/v1/systemone`. |
+| `TYPESAFE_MODEL` | `jev-latest` | Model identifier sent to TypeSafe System One. |
+| `TYPESAFE_TIMEOUT_MS` | `800` | Pre-route request timeout in ms (minimum `100`; fails open on error). |
+| `TYPESAFE_PRE_ROUTE_ENABLED` | `true` | Enables pre-route Jev calls on user turns, error/loop warnings, and every 6th tool hop. |
+| `TYPESAFE_POST_TURN_ENABLED` | `true` | Enables async post-turn flywheel & scope/accomplishment shadow labeling. |
+| `TYPESAFE_PRE_ROUTE_SHADOW_ONLY` | `false` | Records pre-route Jev judgments without affecting routing decisions. |
+| `TYPESAFE_REPO_ALLOWLIST` | unset | Optional comma-separated repo filter for TypeSafe evaluations. |
+| `LFM2D_SHADOW_URL` | unset (`http://127.0.0.1:8099` in `compose.lean.yaml`) | Base URL for non-blocking parallel `lfm2d` (`/v1/opinion`) shadow evaluation. |
+| `LFM2D_SHADOW_TIMEOUT_MS` | `30000` | Active per-call timeout in ms for background `lfm2d` evaluations (excludes FIFO wait). |
+| `LFM2D_SHADOW_USE_CACHE` | `true` | Enables `lfm2d` state/described KV cache reuse. |
+| `LFM2D_SHADOW_QUEUE_CAPACITY` | `512` | Bounded single-worker FIFO queue capacity for `lfm2d` shadow calls. |
 | `AGENTIC_STRONG_PREFIX_CANARY_API_BASE` | `http://host.docker.internal:8001/v1` | OpenAI-compatible backend base URL for the disabled-by-default prefix-cache canary LiteLLM alias. |
 | `AGENTIC_STRONG_PREFIX_CANARY_API_KEY` | `local-key` | API key for the prefix-cache canary backend. |
 | `PREFIX_CACHE_CANARY_ENABLED` | `false` | Enables namespace-allowlisted routing from `agentic/strong` to `agentic/strong-prefix-canary`. |

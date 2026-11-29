@@ -1,6 +1,6 @@
 # Architecture
 
-agentic-os is a single-node Rust orchestrator that fronts LiteLLM-compatible model APIs and adds durable engineering memory, trajectory observability, and deterministic tool mediation. It stores structured state in Postgres, vector recall in Qdrant, and builds context packs that are injected into proxied model requests.
+agentic-os is a single-node Rust orchestrator that fronts direct multi-backend TensorFold/vLLM/OpenAI fleets (`fleet.json`) or LiteLLM-compatible model APIs, adding durable engineering memory, optional vector recall, trajectory observability, deterministic tool mediation, live streaming status/loop guards, and optional System One (`TypeSafe Jev` + parallel `lfm2d`) judgment capture.
 
 ## Public Endpoints
 
@@ -10,23 +10,27 @@ All endpoints except `/health`, `/health/live`, and `/health/ready` require `Aut
 | --- | --- | --- |
 | `/health` | GET | Liveness check for the HTTP process. |
 | `/health/live` | GET | Liveness check alias used by container health checks. |
-| `/health/ready` | GET | Checks Postgres, Qdrant, and LiteLLM reachability. |
-| `/v1/models` | GET | Proxies LiteLLM `/models`; falls back to the configured default model when LiteLLM cannot return JSON. |
-| `/v1/chat/completions` | POST | OpenAI-compatible chat endpoint. It derives namespace/task, classifies the request, derives policy, shapes tools, injects policy/context guidance, forwards to LiteLLM, streams when requested, and persists exchanges. |
-| `/v1/messages` | POST | Anthropic-compatible messages passthrough. It keeps Anthropic format, classifies the request, derives policy, shapes tools, injects guidance into `system`, forwards to LiteLLM `/messages`, and persists exchanges. |
+| `/health/ready` | GET | Checks Postgres, enabled fleet backends (or LiteLLM), and Qdrant (when `QDRANT_URL` is set). |
+| `/v1/models` | GET | Returns enabled fleet models with role/context metadata when `fleet.json` is active, otherwise proxies LiteLLM `/models`. |
+| `/v1/chat/completions` | POST | OpenAI-compatible chat endpoint. Derives namespace/task, classifies request, derives policy, selects fleet backend & effort, runs loop guard/live status ticks, preserves prompt/tools in `strict` mode or injects policy/context in `legacy` mode, streams/forwards, and persists exchanges. |
+| `/v1/messages` | POST | Anthropic-compatible messages endpoint supporting native Anthropic dispatch (`supports_anthropic_messages: true`) or OpenAI translation, live thinking preamble ticks, loop guard, and persistence. |
+| `/v1/messages/count_tokens` | POST | Estimates input token count for Anthropic-format requests (for Claude Code compatibility). |
 | `/v1/validations` | POST | Captures structured validation, patch, remediation, and failure feedback as execution events. |
 | `/tools/authorize` | POST | Authorizes a pending client tool call before execution. Denials return a bounded reason and canonical preferred tool guidance. |
 | `/sessions/start` | POST | Creates an explicit agent session for a repo/task/actor. |
 | `/events/append` | POST | Inserts a memory event in Postgres and best-effort indexes it in Qdrant. |
+| `/events/stream` | GET | Live SSE stream of routing, prefill ETA, escalation, and loop-guard events (filterable by `?repo=`). |
+| `/status/live` | GET | JSON snapshot of active requests and recent live status events (filterable by `?repo=`). |
 | `/harness/guardrail` | POST | Evaluates deterministic harness/runtime guardrail metadata before or around tool execution. |
 | `/harness/outcomes` | POST | Captures append-only accepted-output outcome labels for adversarial harness evals. |
 | `/harness/litellm-callbacks` | POST | Captures raw LiteLLM callback payload JSON and normalizes known ledger fields opportunistically. |
 | `/context/pack` | POST | Builds or returns a cached layered context pack for a repo/task. |
+| `/context/artifacts` | GET, POST | Lists or registers compiled context artifacts for a repo/session. |
 | `/cache/stats` | GET | Returns in-process context cache stats plus persisted vLLM prefix-cache observations when `VLLM_METRICS_URL` is configured. |
 | `/metrics` | GET | Returns Prometheus text exposition. |
 | `/metrics/json` | GET | Returns the legacy JSON metrics snapshot. |
 | `/summaries/checkpoint` | POST | Persists an operator checkpoint event with next actions and open questions. |
-| `/search` | POST | Runs semantic search over Qdrant memory. |
+| `/search` | POST | Runs hybrid Qdrant + Postgres FTS search over memory. |
 
 ## Namespace Model
 
@@ -131,17 +135,39 @@ are replaced.
 
 Request events are durably inserted into Postgres before forwarding, but their Qdrant indexing is background best-effort work so vector embedding does not block request setup.
 
+## Direct Fleet Router & Prefix Modes
+
+When `FLEET_CONFIG_PATH` or `FLEET_CONFIG_JSON` is configured (`orchestrator/src/fleet/`), requests route directly to TensorFold, vLLM, or OpenAI-compatible backends without requiring LiteLLM:
+
+- **Role tiers & workload sharing:** Backends declare roles (`fast`, `subagent`, `coder`, `agent`, `critic`, `heavy`). In `fleet.example.json`, `GLM-5.3-Flash` serves `fast` / `subagent` / `coder` (with busy-aware coder sharing), `dsv41` serves `coder` / `agent` / `critic` with anti-loop defaults (`default_top_p: 0.95`, `default_presence_penalty: 0.15`, `max_output_tokens: 16384`, `high_context_effort_threshold_tokens: 150000`), and `GLM-5.3-EXL3` serves `heavy`.
+- **Affinity, circuit breaking, and KV guard:** Per-conversation (`trajectory_id`) sticky affinity keeps KV prefixes hot across turns, a per-backend failure circuit breaker trips after 3 consecutive errors for 30 s, and a KV guard (`max_model_len * max_prompt_len_fraction`) prevents prompt overflows.
+- **Deterministic escalation:** Failures (`consecutive_validation_failures`, `consecutive_tool_errors`), policy denials, repeated identical tool calls, prior `stream_loop_detected` events, risk profiles (`infra_and_concurrency`, `security_and_auth`), or optional pre-route System One signals escalate the turn's role/effort and break sticky affinity onto a healthier tier.
+- **Prefix modes (`PREFIX_MODE`):** `strict` (default when fleet is configured) preserves incoming system prompts, user messages, and tools byte-for-byte to maximize backend prefix KV cache hits; `legacy` enables prompt/context injection and tool rewriting.
+
+## Live Streaming Observability & Loop Guard
+
+- **Live status hub (`orchestrator/src/live_status.rs`):** Streams request lifecycle, routing, escalation, loop-guard, and estimated prefill progress (`%` + ETA ticks every `STREAM_HEARTBEAT_INTERVAL_MS`) to `/status/live`, `/events/stream`, and (when `STREAM_STATUS_IN_REASONING=true`) into `[agentic-os]` delta reasoning/thinking chunks stripped automatically on re-entry.
+- **Stream loop guard (`orchestrator/src/loop_guard.rs`):** `StreamLoopWatchdog` scans rolling SSE reasoning and content tails mid-stream to abort degenerate verbatim/8-gram repetition spirals before `max_tokens` exhausts, detects empty `length` / `max_tokens` reasoning truncations, and inspects message history for 3+ identical tool calls or trailing tool errors.
+
+## Opt-In System One Judges (`TypeSafe Jev` & Parallel `lfm2d`)
+
+When `TYPESAFE_API_KEY` is configured (`orchestrator/src/typesafe_judge/`), the orchestrator optionally queries TypeSafe Jev (`/v1/systemone`) with redacted sliding-window state while keeping truth-table decisions deterministic in Rust:
+
+- **`pre_route` gate:** Runs on new real user turns, error/loop warnings, or every 6th assistant tool hop (`TYPESAFE_PRE_ROUTE_ENABLED=true`; fails open on error/timeout).
+- **`post_turn` flywheel & shadow telemetry:** Runs asynchronously after stream completion (`post_turn_v2`) to label `turn_outcome`, `verification_passed`, `unverified_completion_claim`, plus shadow-only `scope_creep` and `request_accomplished`.
+- **Parallel `lfm2d` shadow (`LFM2D_SHADOW_URL`):** Enqueues every `pre_route` and `post_turn` state into a non-blocking single-worker FIFO queue (`LFM2D_SHADOW_QUEUE_CAPACITY=512`) calling local `lfm2d` (`/v1/opinion`) and logging paired results alongside Jev in `agentstack_capture.typesafe_judgments`.
+
 ## Startup Order
 
 On boot the orchestrator:
 
 1. Installs logging and metrics.
-2. Creates the Postgres pool.
-3. Acquires the single-writer advisory lock.
+2. Creates the `agentstack` Postgres pool and (when `CAPTURE_DATABASE_URL` is set) initializes `agentstack_capture` tables (`raw_http_exchanges`, `prompt_interventions`, `tool_mediation_decisions`, `trajectory_edit_targets`, `typesafe_judgments`).
+3. Acquires the single-writer advisory lock on `agentstack`.
 4. Runs embedded refinery migrations.
-5. Initializes the Qdrant collection.
-6. Loads local embedder and optional sentiment models.
-7. Starts trajectory idle sweep when enabled.
-8. Starts the summarizer loop and HTTP server.
+5. Best-effort initializes Qdrant if `QDRANT_URL` is configured.
+6. Loads optional local ONNX embedder, optional sentiment model, and optional `TypeSafeJudge` / `lfm2d` shadow client.
+7. Runs startup harness/classification/feature backfills in background (`STARTUP_BACKFILL_BLOCKING=false`, or synchronously before bind when `true`).
+8. Starts trajectory idle sweep, optional summarizer loop, periodic harness repair, and the HTTP server.
 
 The single-writer lock means exactly one orchestrator process may own a given Postgres database.

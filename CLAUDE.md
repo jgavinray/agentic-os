@@ -5,33 +5,37 @@ A local-first agent operating environment — a Rust orchestrator that sits betw
 ## Architecture
 
 ```
-Clients → Orchestrator → [PGSQL state, Qdrant memory, LiteLLM router] → local GPU
+Clients -> Orchestrator -> [PGSQL state + capture, optional Qdrant, direct Fleet backends (TensorFold/vLLM/OpenAI) or LiteLLM] [+ optional TypeSafe Jev / local lfm2d shadow]
 ```
 
 The orchestrator is the "brain stem." Models are interchangeable compute units.
 
 ## Code Layout
 
-`orchestrator/src/` — All Rust source in a flat module tree:
+`orchestrator/src/` — Modular Rust crate layout:
 
 | Module | Responsibility |
 |--------|---------------|
-| `main.rs` | Entry point, routes, graceful shutdown |
-| `handlers.rs` | HTTP endpoints — auth, streaming, persistence (largest file) |
-| `anthropic.rs` | Anthropic↔OpenAI protocol translation, SSE streaming |
-| `db.rs` | Postgres schema, queries, context pack builder |
-| `qdrant.rs` | Qdrant vector store/search via TEI embeddings |
-| `hybrid.rs` | RRF merge for semantic + FTS search |
-| `summarizer.rs` | Background session summarizer |
-| `state.rs` | AppState, request types, task categorization |
-| `logging.rs` | Structured JSON logging init |
+| `main.rs`, `app_router.rs`, `startup/` | Entry point, Axum router, env/config/runtime init, single-writer lock |
+| `fleet/` | Direct multi-backend router (`router.rs`, `config.rs`, `escalation.rs`, `adapter.rs`, `tests.rs`) — role tiers, busy-aware sharing, per-conversation affinity, circuit breakers, KV guards |
+| `handlers/` | Model proxy endpoints (`chat_completions.rs`, `anthropic_messages.rs`), streaming/non-streaming dispatch, SSE stream persistence |
+| `routes/` | Control-plane & observability routes (`health.rs`, `observability.rs`, `tools.rs`, `validations.rs`, `sessions.rs`, `checkpoints.rs`, `search.rs`) |
+| `live_status.rs` | Live status SSE hub (`/status/live`, `/events/stream`), prefill progress & ETA ticks in reasoning streams |
+| `loop_guard.rs` | Mid-stream CoT/text repetition watchdog, empty length-truncation detection, message-history loop signals |
+| `typesafe_judge/` | Opt-in TypeSafe System One (`Jev`) pre-route & post-turn evaluator (`decision.rs`, `questions.rs`, `state_builder.rs`, `store.rs`) + parallel `lfm2d` FIFO shadow engine (`lfm2d_shadow.rs`) |
+| `db/` | Postgres schema, queries, trajectory queries, context pack builder |
+| `context_packing/`, `context_search/`, `context_artifacts/` | Layered context compilation, RRF hybrid recall (Qdrant + Postgres FTS), durable artifact promotion |
+| `request_classification/`, `orchestration_policy/`, `tool_mediation/` | Deterministic pre-LLM intent/risk classifier, operating envelope derivation, tool shaping & `/tools/authorize` |
+| `event_capture/`, `client_capture/`, `execution_feedback/`, `sampling/` | Raw wire capture (`agentstack_capture`), execution events, failure signatures, sampling capture |
+| `summarizer/`, `vllm/`, `state/`, `logging.rs` | Optional background session summarizer, vLLM/TensorFold metrics snapshots, app state, JSON logging |
 
 ## Running
 
 ```bash
-./setup-models.sh        # Download embedding model (one-time)
-docker compose up -d     # Start full stack (postgres, qdrant, embedding, litellm, orchestrator)
-cargo test               # Run tests
+./setup-models.sh                                      # Download embedding/summarizer models (full stack)
+docker compose up -d                                   # Start full stack (postgres, qdrant, embedding, litellm, orchestrator)
+docker compose -f compose.lean.yaml up -d --build      # Start lean direct-fleet stack (postgres + orchestrator only)
+cargo test --manifest-path orchestrator/Cargo.toml --lib  # Run unit tests
 ```
 
 ## Headless Claude Through Orchestrator
@@ -78,11 +82,12 @@ plumbing and are not evidence that intent mediation is correct.
 ## Key Patterns
 
 - **Auth**: Constant-time Bearer token comparison via `subtle` crate. `API_KEYS=token,ns;token2,ns2` format.
-- **Two HTTP clients**: `http` (5-min timeout for normal) and `http_stream` (no timeout for SSE streaming)
+- **Two HTTP clients**: `http` (configurable timeout, default 5 min / 900s in lean Compose) and `http_stream` (no timeout for SSE streaming)
 - **Memory namespaces**: Key-derived, fully isolated per namespace
-- **Context injection**: Appended to existing system message (never duplicates), floor `max_tokens` at 65536
-- **Persistence**: Events stored to Postgres + Qdrant (best-effort, embedding failure doesn't break the event)
-- **Summarizer**: Background loop that summarizes sessions after 20+ messages via LLM
+- **Prefix modes**: `PREFIX_MODE=strict` (default when `fleet.json` is set) preserves prompt/tools byte-for-byte for backend KV cache hits; `legacy` enables prompt/context/tool rewriting
+- **Persistence**: Events stored to Postgres + best-effort Qdrant; optional raw wire/judgment capture stored in `agentstack_capture`
+- **Summarizer**: Background loop (enabled when `SUMMARIZER_BASE_URL` is configured, disabled cleanly in lean mode)
+- **Loop guard & live ticks**: Mid-stream `StreamLoopWatchdog` aborts runaway CoT/text loops early; `[agentic-os]` prefill/ETA ticks in reasoning streams are stripped automatically on re-entry
 
 ## Conventions
 
@@ -90,4 +95,4 @@ plumbing and are not evidence that intent mediation is correct.
 - **Errors**: `anyhow::Error` for opaque, `Result` for propagation
 - **Tests**: Inline `#[cfg(test)]` modules with unit tests
 - **Commits**: conventional commits only (`feat:`, `fix:`, `chore:`, etc.)
-- **Docker**: `cgr.dev/chainguard/rust:latest-dev`, multi-stage, glibc
+- **Docker**: `rust:latest` builder + `debian:trixie-slim` runtime (`orchestrator/Dockerfile`)
