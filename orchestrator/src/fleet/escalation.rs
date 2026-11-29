@@ -25,6 +25,9 @@ pub struct TrajectorySignals {
     /// `messages` array.
     #[serde(default)]
     pub consecutive_tool_errors: u32,
+    /// Optional structured judgment signals from TypeSafe Jev (`/v1/systemone`).
+    #[serde(default)]
+    pub judge_signals: Option<crate::typesafe_judge::JudgeEscalationSignals>,
     /// Optional most recent failure signature for logging/metadata.
     pub last_failure_signature: Option<String>,
 }
@@ -39,6 +42,35 @@ impl TrajectorySignals {
         if self.last_failure_signature.is_none() {
             self.last_failure_signature = msg.signature.clone();
         }
+    }
+
+    /// Merge System One (`TypeSafe Jev`) pre-route or persisted post-turn judgment signals.
+    pub fn merge_judge_signals(&mut self, incoming: crate::typesafe_judge::JudgeEscalationSignals) {
+        let merged = match self.judge_signals.take() {
+            Some(existing) => crate::typesafe_judge::JudgeEscalationSignals {
+                suggested_role: incoming.suggested_role.or(existing.suggested_role),
+                high_risk_domain: existing.high_risk_domain || incoming.high_risk_domain,
+                user_dissatisfied: existing.user_dissatisfied || incoming.user_dissatisfied,
+                tools_failing: existing.tools_failing || incoming.tools_failing,
+                assistant_stalled: existing.assistant_stalled || incoming.assistant_stalled,
+                unverified_completion_claim: existing.unverified_completion_claim
+                    || incoming.unverified_completion_claim,
+                summary: incoming.summary.or(existing.summary),
+            },
+            None => incoming,
+        };
+        if self.last_failure_signature.is_none() {
+            if merged.assistant_stalled {
+                self.last_failure_signature = Some("typesafe_assistant_stalled".to_string());
+            } else if merged.unverified_completion_claim {
+                self.last_failure_signature =
+                    Some("typesafe_unverified_completion_claim".to_string());
+            } else if merged.user_dissatisfied && merged.tools_failing {
+                self.last_failure_signature =
+                    Some("typesafe_dissatisfied_with_failing_tools".to_string());
+            }
+        }
+        self.judge_signals = Some(merged);
     }
 }
 
@@ -176,6 +208,54 @@ pub fn evaluate_escalation(
         effort = effort.bump();
         escalated = true;
         reasons.push("consecutive_tool_error_effort_bump");
+    }
+
+    if let Some(judge) = signals.judge_signals.as_ref() {
+        if judge.high_risk_domain {
+            if FleetRole::Agent.tier_rank() > role.tier_rank() {
+                role = FleetRole::Agent;
+            }
+            if effort < ReasoningEffort::High {
+                effort = ReasoningEffort::High;
+            }
+            escalated = true;
+            reasons.push("typesafe_high_risk_domain");
+        }
+        if judge.assistant_stalled {
+            let next_role = role.escalate();
+            if next_role != role {
+                role = next_role;
+            }
+            break_sticky_affinity = true;
+            escalated = true;
+            reasons.push("typesafe_assistant_stalled");
+        }
+        if judge.user_dissatisfied && judge.tools_failing {
+            let next_role = role.escalate();
+            if next_role != role {
+                role = next_role;
+            }
+            break_sticky_affinity = true;
+            if effort < ReasoningEffort::High {
+                effort = ReasoningEffort::High;
+            }
+            escalated = true;
+            reasons.push("typesafe_dissatisfied_with_failing_tools");
+        } else if judge.user_dissatisfied {
+            effort = effort.bump();
+            escalated = true;
+            reasons.push("typesafe_user_dissatisfied");
+        }
+        if judge.unverified_completion_claim {
+            role = if role.tier_rank() < FleetRole::Critic.tier_rank() {
+                FleetRole::Critic
+            } else {
+                role.escalate()
+            };
+            break_sticky_affinity = true;
+            escalated = true;
+            reasons.push("typesafe_unverified_completion_critic");
+        }
     }
 
     reasons.dedup();

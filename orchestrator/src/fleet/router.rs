@@ -153,7 +153,17 @@ impl FleetRouter {
         }
 
         let estimated_tokens = estimate_prompt_tokens(req.payload);
-        let base_role = infer_base_role(req.requested_model, req.intent, req.recommended_route);
+        let judge_role = req
+            .signals
+            .judge_signals
+            .as_ref()
+            .and_then(|j| j.suggested_role);
+        let base_role = infer_base_role(
+            req.requested_model,
+            req.intent,
+            req.recommended_route,
+            judge_role,
+        );
         let matched_profiles = self.config.matching_risk_profiles(req.user_content);
         let escalation =
             evaluate_escalation(base_role, req.base_effort, req.signals, &matched_profiles);
@@ -515,6 +525,7 @@ fn infer_base_role(
     requested_model: Option<&str>,
     intent: Option<RequestIntent>,
     recommended_route: Option<RecommendedRoute>,
+    judge_role: Option<FleetRole>,
 ) -> FleetRole {
     // 1. Honor Claude tier aliases dynamically against the fleet.
     if let Some(model) = requested_model {
@@ -530,7 +541,12 @@ fn infer_base_role(
         }
     }
 
-    // 2. Map classification route + intent onto fleet roles.
+    // 2. Prefer TypeSafe Jev semantic task_kind when available on `auto` / generic requests.
+    if let Some(role) = judge_role {
+        return role;
+    }
+
+    // 3. Map classification route + intent onto fleet roles.
     match (recommended_route, intent) {
         (Some(RecommendedRoute::StrongLocalModel), _) => FleetRole::Heavy,
         (_, Some(RequestIntent::Explain | RequestIntent::Summarize | RequestIntent::Classify)) => {

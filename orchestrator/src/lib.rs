@@ -49,6 +49,7 @@ pub mod token_limits;
 pub mod tool_mediation;
 pub mod total_recall;
 pub mod trajectory;
+pub mod typesafe_judge;
 pub mod vllm;
 
 #[cfg(test)]

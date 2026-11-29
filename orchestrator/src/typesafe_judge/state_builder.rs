@@ -1,0 +1,366 @@
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{json, Value};
+
+use crate::fleet::TrajectorySignals;
+
+const MAX_RECENT_TURNS: usize = 6;
+const MAX_RECENT_TOOL_OUTPUTS: usize = 4;
+const MAX_TURN_TEXT_CHARS: usize = 800;
+const MAX_TOOL_ARGS_CHARS: usize = 300;
+const MAX_TOOL_OUTPUT_CHARS: usize = 600;
+const MAX_POST_USER_CHARS: usize = 1200;
+const MAX_POST_ASSISTANT_CHARS: usize = 2000;
+const MAX_POST_REASONING_CHARS: usize = 1200;
+
+fn redaction_patterns() -> &'static Vec<(&'static Regex, &'static str)> {
+    static PATTERNS: OnceLock<Vec<(&'static Regex, &'static str)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        fn compile(pat: &str) -> &'static Regex {
+            Box::leak(Box::new(Regex::new(pat).expect("valid redaction regex")))
+        }
+        vec![
+            (
+                compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{12,}"),
+                "Bearer [REDACTED]",
+            ),
+            (
+                compile(r"\b(?:sk|ghp|gho|ts|xoxb|AIza|AKIA)[A-Za-z0-9_\-]{10,}"),
+                "[REDACTED]",
+            ),
+            (
+                compile(r#"(?i)\b(password|api_key|secret|token)\s*([:=])\s*["']?([^\s"',;}{]{6,})["']?"#),
+                "$1$2[REDACTED]",
+            ),
+        ]
+    })
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for (re, replacement) in redaction_patterns() {
+        out = re.replace_all(&out, *replacement).into_owned();
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn redact_and_truncate(text: &str, max_chars: usize) -> String {
+    truncate_chars(&redact_secrets(text), max_chars)
+}
+
+fn is_synthetic_user_wrapper(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("<system-reminder>")
+        || trimmed.starts_with("<system-notice>")
+}
+
+fn extract_text(val: Option<&Value>) -> String {
+    let Some(val) = val else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        return arr
+            .iter()
+            .filter_map(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("text")
+                    || item.get("type").is_none()
+                {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
+}
+
+pub fn extract_recent_tool_outputs(payload: Option<&Value>, is_anthropic: bool) -> Vec<String> {
+    let Some(messages) = payload
+        .and_then(|p| p.get("messages"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut outputs = Vec::new();
+    for msg in messages.iter().rev() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if !is_anthropic && role == "tool" {
+            let text = extract_text(msg.get("content"));
+            if !text.trim().is_empty() {
+                outputs.push(redact_and_truncate(&text, MAX_TOOL_OUTPUT_CHARS));
+            }
+        } else if is_anthropic && role == "user" {
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for block in blocks.iter().rev() {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let is_err = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let raw = extract_text(block.get("content"));
+                    let prefixed = if is_err {
+                        format!("[tool_result is_error=true] {raw}")
+                    } else {
+                        raw
+                    };
+                    if !prefixed.trim().is_empty() {
+                        outputs.push(redact_and_truncate(&prefixed, MAX_TOOL_OUTPUT_CHARS));
+                        if outputs.len() >= MAX_RECENT_TOOL_OUTPUTS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if outputs.len() >= MAX_RECENT_TOOL_OUTPUTS {
+            break;
+        }
+    }
+    outputs.reverse();
+    outputs
+}
+
+fn summarize_assistant_tool_calls(msg: &Value, is_anthropic: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    if !is_anthropic {
+        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in calls {
+                let Some(fn_obj) = tc.get("function") else {
+                    continue;
+                };
+                let name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = fn_obj
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !name.is_empty() {
+                    out.push(json!({
+                        "name": name,
+                        "args": redact_and_truncate(args, MAX_TOOL_ARGS_CHARS),
+                    }));
+                }
+            }
+        }
+    } else if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+            let input = block
+                .get("input")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            if !name.is_empty() {
+                out.push(json!({
+                    "name": name,
+                    "args": redact_and_truncate(&input, MAX_TOOL_ARGS_CHARS),
+                }));
+            }
+        }
+    }
+    out
+}
+
+pub fn build_pre_route_state(
+    payload: &Value,
+    is_anthropic: bool,
+    user_content: &str,
+    repo: &str,
+    task: &str,
+) -> Value {
+    let messages = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let has_prior_turns = messages.len() > 1;
+    let start = messages.len().saturating_sub(MAX_RECENT_TURNS);
+    let recent_turns: Vec<Value> = messages[start..]
+        .iter()
+        .map(|msg| {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");
+            let text = redact_and_truncate(&extract_text(msg.get("content")), MAX_TURN_TEXT_CHARS);
+            let mut item = json!({
+                "role": role,
+                "text": text,
+            });
+            if role == "assistant" {
+                let tool_calls = summarize_assistant_tool_calls(msg, is_anthropic);
+                if !tool_calls.is_empty() {
+                    item["tool_calls"] = Value::Array(tool_calls);
+                }
+            }
+            item
+        })
+        .collect();
+
+    let recent_tool_outputs = extract_recent_tool_outputs(Some(payload), is_anthropic);
+
+    json!({
+        "repo": repo,
+        "task": task,
+        "latest_user_message": redact_and_truncate(user_content, MAX_TURN_TEXT_CHARS),
+        "has_prior_turns": has_prior_turns,
+        "recent_turns": recent_turns,
+        "recent_tool_outputs": recent_tool_outputs,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_post_turn_state(
+    user_content: &str,
+    assistant_content: &str,
+    reasoning_tail: &str,
+    tool_outputs: &[String],
+    stop_reason: Option<&str>,
+    backend_id: &str,
+    model: &str,
+    escalated: bool,
+) -> Value {
+    let start = tool_outputs.len().saturating_sub(MAX_RECENT_TOOL_OUTPUTS);
+    let bounded_tools: Vec<String> = tool_outputs[start..]
+        .iter()
+        .map(|t| redact_and_truncate(t, MAX_TOOL_OUTPUT_CHARS))
+        .collect();
+
+    json!({
+        "latest_user_message": redact_and_truncate(user_content, MAX_POST_USER_CHARS),
+        "assistant_response": redact_and_truncate(assistant_content, MAX_POST_ASSISTANT_CHARS),
+        "reasoning_excerpt": redact_and_truncate(reasoning_tail, MAX_POST_REASONING_CHARS),
+        "tool_outputs": bounded_tools,
+        "stop_reason": stop_reason,
+        "backend_id": backend_id,
+        "model": model,
+        "escalated": escalated,
+    })
+}
+
+pub fn extract_reasoning_tail_from_sse(raw: &str, is_anthropic: bool, max_chars: usize) -> String {
+    let mut reasoning = String::new();
+    for line in raw.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let piece = if !is_anthropic {
+            val.pointer("/choices/0/delta/reasoning_content")
+                .or_else(|| val.pointer("/choices/0/delta/reasoning"))
+                .and_then(Value::as_str)
+        } else if val.get("type").and_then(Value::as_str) == Some("content_block_delta")
+            && val.pointer("/delta/type").and_then(Value::as_str) == Some("thinking_delta")
+        {
+            val.pointer("/delta/thinking").and_then(Value::as_str)
+        } else {
+            None
+        };
+        if let Some(chunk) = piece {
+            for seg in chunk.split_inclusive('\n') {
+                if !seg.trim_start().starts_with(crate::live_status::AGENTIC_STATUS_PREFIX) {
+                    reasoning.push_str(seg);
+                }
+            }
+        }
+    }
+    let total = reasoning.chars().count();
+    if total <= max_chars {
+        reasoning
+    } else {
+        let skip = total - max_chars;
+        let idx = reasoning
+            .char_indices()
+            .nth(skip)
+            .map_or(reasoning.len(), |(i, _)| i);
+        reasoning[idx..].to_string()
+    }
+}
+
+fn is_real_user_message(msg: &Value, is_anthropic: bool) -> bool {
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if is_anthropic {
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            let has_tool_result = blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+            if has_tool_result {
+                let non_tool_text: String = blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) != Some("tool_result"))
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return !is_synthetic_user_wrapper(&non_tool_text);
+            }
+        }
+    }
+    let text = extract_text(msg.get("content"));
+    !is_synthetic_user_wrapper(&text)
+}
+
+/// Gate pre-route Jev calls so healthy intermediate tool-call hops incur zero
+/// external latency while new user turns, error/loop warnings, and every 6th
+/// tool hop are evaluated.
+pub fn should_invoke_pre_route(
+    payload: &Value,
+    is_anthropic: bool,
+    signals: &TrajectorySignals,
+) -> bool {
+    if signals.consecutive_tool_errors >= 1
+        || signals.repeated_tool_calls >= 2
+        || signals.degenerate_loops >= 1
+        || signals.consecutive_validation_failures >= 1
+    {
+        return true;
+    }
+
+    let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    if is_real_user_message(last, is_anthropic) {
+        return true;
+    }
+
+    let mut tool_turns_since_user = 0usize;
+    for msg in messages.iter().rev() {
+        if is_real_user_message(msg, is_anthropic) {
+            break;
+        }
+        if msg.get("role").and_then(Value::as_str) == Some("assistant")
+            && !summarize_assistant_tool_calls(msg, is_anthropic).is_empty()
+        {
+            tool_turns_since_user += 1;
+        }
+    }
+    tool_turns_since_user > 0 && tool_turns_since_user % 6 == 0
+}

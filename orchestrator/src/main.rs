@@ -21,6 +21,7 @@ async fn main() -> Result<(), anyhow::Error> {
         prompt_intervention_records::init(&pool).await?;
         tool_mediation_decision_store::init(&pool).await?;
         tool_mediation_edit_targets::init(&pool).await?;
+        orchestrator::typesafe_judge::init(&pool).await?;
         Some(pool)
     } else {
         None
@@ -45,6 +46,20 @@ async fn main() -> Result<(), anyhow::Error> {
     let sentiment_classifier = startup_runtime::load_sentiment_classifier_from_env();
     let (http, http_stream) =
         startup_runtime::build_http_clients(config.litellm_request_timeout_secs)?;
+    let typesafe_judge = config
+        .typesafe_config
+        .map(orchestrator::typesafe_judge::TypeSafeJudge::new)
+        .transpose()?
+        .map(Arc::new);
+    if let Some(ref judge) = typesafe_judge {
+        tracing::info!(
+            model = %judge.model(),
+            shadow_only = judge.pre_route_shadow_only(),
+            "TypeSafe System One judge enabled"
+        );
+    } else {
+        tracing::info!("TYPESAFE_API_KEY unset; TypeSafe System One judge disabled");
+    }
 
     let metrics = telemetry::MetricsRegistry::new();
     telemetry::prime_metrics(
@@ -101,6 +116,7 @@ async fn main() -> Result<(), anyhow::Error> {
         stream_heartbeat_interval_ms: config.stream_heartbeat_interval_ms,
         stream_status_in_reasoning: config.stream_status_in_reasoning,
         live_status: orchestrator::live_status::LiveStatusHub::new(),
+        typesafe_judge,
         prometheus,
         metrics,
     });

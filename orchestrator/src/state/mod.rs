@@ -120,6 +120,8 @@ pub struct AppState {
     pub stream_status_in_reasoning: bool,
     /// In-memory live request status registry and SSE broadcast hub (`/status/live`, `/events/stream`).
     pub live_status: crate::live_status::LiveStatusHub,
+    /// Optional opt-in TypeSafe (`Jev`, `/v1/systemone`) System One escalation & flywheel judge.
+    pub typesafe_judge: Option<Arc<crate::typesafe_judge::TypeSafeJudge>>,
     /// Prometheus scrape handle.
     pub prometheus: metrics_exporter_prometheus::PrometheusHandle,
     /// JSON compatibility snapshot for legacy metrics callers.

@@ -1,0 +1,647 @@
+pub mod decision;
+pub mod questions;
+pub mod state_builder;
+pub mod store;
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use deadpool_postgres::Pool;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::fleet::TrajectorySignals;
+use crate::startup::env as startup_env;
+
+pub use decision::{
+    decide_post_turn, decide_pre_route, JudgeEscalationSignals, PostTurnDecision,
+    PreRouteDecision, SystemOneAnswer, SystemOneResponse, SystemOneUsage,
+};
+pub use questions::{
+    post_turn_questions, pre_route_questions, questions_sha256, POST_TURN_QUESTIONS_VERSION,
+    PRE_ROUTE_QUESTIONS_VERSION,
+};
+pub use state_builder::{
+    build_post_turn_state, build_pre_route_state, extract_reasoning_tail_from_sse,
+    extract_recent_tool_outputs, redact_secrets, should_invoke_pre_route,
+};
+pub use store::{init, insert_best_effort, TypeSafeJudgmentRecord};
+
+const DEFAULT_BASE_URL: &str = "https://api.typesafe.ai";
+const DEFAULT_MODEL: &str = "jev-latest";
+const DEFAULT_PRE_ROUTE_TIMEOUT_MS: u64 = 800;
+const MIN_PRE_ROUTE_TIMEOUT_MS: u64 = 100;
+const DEFAULT_POST_TURN_TIMEOUT_MS: u64 = 4000;
+
+#[derive(Clone, Debug)]
+pub struct TypeSafeConfig {
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub pre_route_timeout_ms: u64,
+    pub post_turn_timeout_ms: u64,
+    pub pre_route_enabled: bool,
+    pub post_turn_enabled: bool,
+    pub pre_route_shadow_only: bool,
+    pub repo_allowlist: HashSet<String>,
+}
+
+impl TypeSafeConfig {
+    pub fn from_env() -> Option<Self> {
+        let api_key = startup_env::optional_trimmed_env("TYPESAFE_API_KEY")?;
+        let base_url = startup_env::optional_trimmed_url_env("TYPESAFE_BASE_URL")
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let model = startup_env::optional_trimmed_env("TYPESAFE_MODEL")
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let pre_route_timeout_ms = startup_env::parsed_env_min(
+            "TYPESAFE_TIMEOUT_MS",
+            DEFAULT_PRE_ROUTE_TIMEOUT_MS,
+            MIN_PRE_ROUTE_TIMEOUT_MS,
+        );
+        let post_turn_timeout_ms = DEFAULT_POST_TURN_TIMEOUT_MS.max(pre_route_timeout_ms);
+        let pre_route_enabled = startup_env::bool_env("TYPESAFE_PRE_ROUTE_ENABLED", true);
+        let post_turn_enabled = startup_env::bool_env("TYPESAFE_POST_TURN_ENABLED", true);
+        let pre_route_shadow_only = startup_env::bool_env("TYPESAFE_PRE_ROUTE_SHADOW_ONLY", false);
+        let repo_allowlist = startup_env::comma_list_env("TYPESAFE_REPO_ALLOWLIST");
+        Some(Self {
+            api_key,
+            base_url,
+            model,
+            pre_route_timeout_ms,
+            post_turn_timeout_ms,
+            pre_route_enabled,
+            post_turn_enabled,
+            pre_route_shadow_only,
+            repo_allowlist,
+        })
+    }
+}
+
+pub struct PreRouteContext<'a> {
+    pub exchange_id: Uuid,
+    pub session_id: Option<&'a str>,
+    pub trajectory_id: Option<Uuid>,
+    pub repo: &'a str,
+    pub task: &'a str,
+    pub endpoint: &'a str,
+    pub payload: &'a Value,
+    pub user_content: &'a str,
+    pub is_anthropic: bool,
+}
+
+pub struct PostTurnContext<'a> {
+    pub exchange_id: Uuid,
+    pub attempt_id: Option<Uuid>,
+    pub session_id: Option<&'a str>,
+    pub trajectory_id: Option<Uuid>,
+    pub repo: &'a str,
+    pub endpoint: &'a str,
+    pub user_content: &'a str,
+    pub assistant_content: &'a str,
+    pub reasoning_tail: &'a str,
+    pub tool_outputs: &'a [String],
+    pub stop_reason: Option<&'a str>,
+    pub backend_id: &'a str,
+    pub model: &'a str,
+    pub escalated: bool,
+}
+
+#[derive(Clone)]
+pub struct TypeSafeJudge {
+    config: TypeSafeConfig,
+    http: reqwest::Client,
+    pre_route_questions: Value,
+    pre_route_sha256: String,
+    post_turn_questions: Value,
+    post_turn_sha256: String,
+}
+
+impl TypeSafeJudge {
+    pub fn new(config: TypeSafeConfig) -> Result<Self, anyhow::Error> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()?;
+        let pre_q = pre_route_questions();
+        let pre_sha = questions_sha256(&pre_q);
+        let post_q = post_turn_questions();
+        let post_sha = questions_sha256(&post_q);
+        Ok(Self {
+            config,
+            http,
+            pre_route_questions: pre_q,
+            pre_route_sha256: pre_sha,
+            post_turn_questions: post_q,
+            post_turn_sha256: post_sha,
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.config.model
+    }
+
+    pub fn repo_allowed(&self, repo: &str) -> bool {
+        self.config.repo_allowlist.is_empty() || self.config.repo_allowlist.contains(repo)
+    }
+
+    pub fn pre_route_shadow_only(&self) -> bool {
+        self.config.pre_route_shadow_only
+    }
+
+    pub fn should_run_pre_route(
+        &self,
+        repo: &str,
+        payload: &Value,
+        is_anthropic: bool,
+        signals: &TrajectorySignals,
+    ) -> bool {
+        self.config.pre_route_enabled
+            && self.repo_allowed(repo)
+            && should_invoke_pre_route(payload, is_anthropic, signals)
+    }
+
+    pub fn post_turn_enabled(&self, repo: &str) -> bool {
+        self.config.post_turn_enabled && self.repo_allowed(repo)
+    }
+
+    pub async fn evaluate_pre_route(
+        &self,
+        capture_pool: Option<&Pool>,
+        ctx: PreRouteContext<'_>,
+    ) -> Result<PreRouteDecision, anyhow::Error> {
+        let state = build_pre_route_state(
+            ctx.payload,
+            ctx.is_anthropic,
+            ctx.user_content,
+            ctx.repo,
+            ctx.task,
+        );
+        let request_payload = json!({
+            "model": self.config.model,
+            "state": state,
+            "questions": self.pre_route_questions,
+        });
+        let call = self
+            .call_systemone(
+                &request_payload,
+                Duration::from_millis(self.config.pre_route_timeout_ms),
+            )
+            .await;
+
+        match call {
+            Ok((status, latency_ms, raw_resp, parsed)) => {
+                let decision = decide_pre_route(&parsed);
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "pre_route".to_string(),
+                    exchange_id: Some(ctx.exchange_id),
+                    attempt_id: None,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: Some(ctx.repo.to_string()),
+                    endpoint: ctx.endpoint.to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: Some(parsed.model.clone()),
+                    questions_version: PRE_ROUTE_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: self.pre_route_sha256.clone(),
+                    request_payload,
+                    response_payload: Some(raw_resp),
+                    http_status: Some(status),
+                    latency_ms,
+                    input_tokens: parsed.usage.as_ref().map(|u| u.input_tokens),
+                    output_tokens: parsed.usage.as_ref().map(|u| u.output_tokens),
+                    decision_taken: decision.decision_taken.clone(),
+                    decision_metadata: Some(json!({
+                        "shadow_only": self.config.pre_route_shadow_only,
+                        "task_kind": decision.task_kind,
+                        "task_kind_probability": decision.task_kind_probability,
+                        "probabilities": decision.probabilities,
+                        "signals": decision.signals,
+                    })),
+                    error_message: None,
+                };
+                insert_best_effort(capture_pool, record).await;
+                Ok(decision)
+            }
+            Err(err) => {
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "pre_route".to_string(),
+                    exchange_id: Some(ctx.exchange_id),
+                    attempt_id: None,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: Some(ctx.repo.to_string()),
+                    endpoint: ctx.endpoint.to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: None,
+                    questions_version: PRE_ROUTE_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: self.pre_route_sha256.clone(),
+                    request_payload,
+                    response_payload: err.response_payload,
+                    http_status: err.http_status,
+                    latency_ms: err.latency_ms,
+                    input_tokens: None,
+                    output_tokens: None,
+                    decision_taken: "fallback_on_error".to_string(),
+                    decision_metadata: None,
+                    error_message: Some(err.message.clone()),
+                };
+                insert_best_effort(capture_pool, record).await;
+                Err(anyhow::anyhow!(err.message))
+            }
+        }
+    }
+
+    pub async fn evaluate_post_turn(
+        &self,
+        capture_pool: Option<&Pool>,
+        ctx: PostTurnContext<'_>,
+    ) -> Result<PostTurnDecision, anyhow::Error> {
+        let state = build_post_turn_state(
+            ctx.user_content,
+            ctx.assistant_content,
+            ctx.reasoning_tail,
+            ctx.tool_outputs,
+            ctx.stop_reason,
+            ctx.backend_id,
+            ctx.model,
+            ctx.escalated,
+        );
+        let request_payload = json!({
+            "model": self.config.model,
+            "state": state,
+            "questions": self.post_turn_questions,
+        });
+        let call = self
+            .call_systemone(
+                &request_payload,
+                Duration::from_millis(self.config.post_turn_timeout_ms),
+            )
+            .await;
+
+        match call {
+            Ok((status, latency_ms, raw_resp, parsed)) => {
+                let decision = decide_post_turn(&parsed);
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "post_turn".to_string(),
+                    exchange_id: Some(ctx.exchange_id),
+                    attempt_id: ctx.attempt_id,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: Some(ctx.repo.to_string()),
+                    endpoint: ctx.endpoint.to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: Some(parsed.model.clone()),
+                    questions_version: POST_TURN_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: self.post_turn_sha256.clone(),
+                    request_payload,
+                    response_payload: Some(raw_resp),
+                    http_status: Some(status),
+                    latency_ms,
+                    input_tokens: parsed.usage.as_ref().map(|u| u.input_tokens),
+                    output_tokens: parsed.usage.as_ref().map(|u| u.output_tokens),
+                    decision_taken: decision.decision_taken.clone(),
+                    decision_metadata: Some(json!({
+                        "turn_outcome": decision.turn_outcome,
+                        "verification_passed": decision.verification_passed,
+                        "unverified_completion_claim": decision.unverified_completion_claim,
+                        "flag_unverified_completion": decision.flag_unverified_completion,
+                    })),
+                    error_message: None,
+                };
+                insert_best_effort(capture_pool, record).await;
+                Ok(decision)
+            }
+            Err(err) => {
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "post_turn".to_string(),
+                    exchange_id: Some(ctx.exchange_id),
+                    attempt_id: ctx.attempt_id,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: Some(ctx.repo.to_string()),
+                    endpoint: ctx.endpoint.to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: None,
+                    questions_version: POST_TURN_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: self.post_turn_sha256.clone(),
+                    request_payload,
+                    response_payload: err.response_payload,
+                    http_status: err.http_status,
+                    latency_ms: err.latency_ms,
+                    input_tokens: None,
+                    output_tokens: None,
+                    decision_taken: "fallback_on_error".to_string(),
+                    decision_metadata: None,
+                    error_message: Some(err.message.clone()),
+                };
+                insert_best_effort(capture_pool, record).await;
+                Err(anyhow::anyhow!(err.message))
+            }
+        }
+    }
+
+    async fn call_systemone(
+        &self,
+        request_payload: &Value,
+        timeout: Duration,
+    ) -> Result<(i32, i32, Value, SystemOneResponse), SystemOneCallError> {
+        let url = format!("{}/v1/systemone", self.config.base_url);
+        let started = Instant::now();
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.config.api_key)
+            .timeout(timeout)
+            .json(request_payload)
+            .send()
+            .await
+            .map_err(|e| SystemOneCallError {
+                http_status: None,
+                latency_ms: started.elapsed().as_millis() as i32,
+                response_payload: None,
+                message: format!("request error: {e}"),
+            })?;
+
+        let status = resp.status();
+        let status_code = status.as_u16() as i32;
+        let body_text = resp.text().await.unwrap_or_default();
+        let latency_ms = started.elapsed().as_millis() as i32;
+        let parsed_json = serde_json::from_str::<Value>(&body_text).ok();
+
+        if !status.is_success() {
+            return Err(SystemOneCallError {
+                http_status: Some(status_code),
+                latency_ms,
+                response_payload: parsed_json,
+                message: format!(
+                    "typesafe HTTP {}: {}",
+                    status_code,
+                    body_text.chars().take(300).collect::<String>()
+                ),
+            });
+        }
+
+        let raw_val = parsed_json.ok_or_else(|| SystemOneCallError {
+            http_status: Some(status_code),
+            latency_ms,
+            response_payload: None,
+            message: "typesafe response was not valid JSON".to_string(),
+        })?;
+
+        let typed: SystemOneResponse =
+            serde_json::from_value(raw_val.clone()).map_err(|e| SystemOneCallError {
+                http_status: Some(status_code),
+                latency_ms,
+                response_payload: Some(raw_val.clone()),
+                message: format!("typesafe response schema mismatch: {e}"),
+            })?;
+
+        Ok((status_code, latency_ms, raw_val, typed))
+    }
+}
+
+struct SystemOneCallError {
+    http_status: Option<i32>,
+    latency_ms: i32,
+    response_payload: Option<Value>,
+    message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::fleet::FleetRole;
+
+    #[test]
+    fn redact_secrets_strips_bearer_keys_and_assignments() {
+        let input = "Authorization: Bearer supersecret_bearer_token_12345\nsk-agent-clean-002_longkey123 api_key=\"ts_abcdef12345678\"";
+        let redacted = redact_secrets(input);
+        assert!(!redacted.contains("supersecret_bearer_token_12345"));
+        assert!(!redacted.contains("sk-agent-clean-002"));
+        assert!(!redacted.contains("ts_abcdef12345678"));
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("api_key=[REDACTED]"));
+    }
+
+    #[test]
+    fn pre_route_trigger_gates_rapid_healthy_tool_hops_and_fires_on_user_errors_or_6th_hop() {
+        let clean_signals = TrajectorySignals::default();
+
+        // Trailing real user message triggers.
+        let user_turn = json!({
+            "messages": [{"role": "user", "content": "So this is done and now working?"}]
+        });
+        assert!(should_invoke_pre_route(&user_turn, false, &clean_signals));
+
+        // Healthy rapid tool hop (1st tool output) does NOT trigger.
+        let hop1 = json!({
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "content": "fn main() {}"}
+            ]
+        });
+        assert!(!should_invoke_pre_route(&hop1, false, &clean_signals));
+
+        // Trailing synthetic <system-reminder> wrapper on a non-6th hop does NOT trigger.
+        let hop1_reminder = json!({
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "content": "fn main() {}"},
+                {"role": "user", "content": "<system-reminder>continue</system-reminder>"}
+            ]
+        });
+        assert!(!should_invoke_pre_route(&hop1_reminder, false, &clean_signals));
+
+        // Any tool error in TrajectorySignals DOES trigger.
+        let err_signals = TrajectorySignals {
+            consecutive_tool_errors: 1,
+            ..Default::default()
+        };
+        assert!(should_invoke_pre_route(&hop1, false, &err_signals));
+
+        // Every 6th assistant tool turn since real user message DOES trigger.
+        let mut msgs = vec![json!({"role": "user", "content": "fix bug"})];
+        for i in 0..6 {
+            msgs.push(json!({"role": "assistant", "tool_calls": [{"id": i.to_string(), "function": {"name": "bash", "arguments": "{}"}}]}));
+            msgs.push(json!({"role": "tool", "content": "ok"}));
+        }
+        let hop6 = json!({"messages": msgs});
+        assert!(should_invoke_pre_route(&hop6, false, &clean_signals));
+    }
+
+    #[test]
+    fn truth_table_handles_calibrated_probabilities_and_thresholds() {
+        let resp: SystemOneResponse = serde_json::from_value(json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "task_kind": {
+                    "type": "choice",
+                    "choice": "debugging_root_cause",
+                    "confidence": 0.85,
+                    "probabilities": {
+                        "quick_question": 0.05,
+                        "code_implementation": 0.10,
+                        "debugging_root_cause": 0.80,
+                        "architecture_planning": 0.03,
+                        "code_review_critic": 0.02
+                    }
+                },
+                "high_risk_domain": {"type": "noul", "noul": 0.12},
+                "user_dissatisfied_or_correcting": {"type": "noul", "noul": 0.88},
+                "recent_tools_failing_or_unreliable": {"type": "noul", "noul": 0.75},
+                "assistant_stalled": {"type": "noul", "noul": 0.25}
+            },
+            "usage": {"input_tokens": 220, "output_tokens": 12}
+        }))
+        .unwrap();
+
+        let dec = decide_pre_route(&resp);
+        assert_eq!(dec.signals.suggested_role, Some(FleetRole::Agent));
+        assert!(!dec.signals.high_risk_domain);
+        assert!(dec.signals.user_dissatisfied);
+        assert!(dec.signals.tools_failing);
+        assert!(!dec.signals.assistant_stalled);
+        assert_eq!(
+            dec.decision_taken,
+            "escalate_dissatisfied_with_failing_tools"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_posts_openapi_shape_with_bearer_and_fails_open_on_error() {
+        #[derive(Clone, Default)]
+        struct Seen {
+            auth: Arc<Mutex<Option<String>>>,
+            body: Arc<Mutex<Option<Value>>>,
+            fail_next: Arc<Mutex<bool>>,
+        }
+
+        let seen = Seen::default();
+        let app = Router::new()
+            .route(
+                "/v1/systemone",
+                post(
+                    |State(seen): State<Seen>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                        *seen.auth.lock().unwrap() = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        *seen.body.lock().unwrap() = Some(body);
+                        if *seen.fail_next.lock().unwrap() {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({"detail": "boom"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "model": "jev-1.14.0",
+                                "answers": {
+                                    "task_kind": {
+                                        "type": "choice",
+                                        "choice": "code_implementation",
+                                        "confidence": 0.9,
+                                        "probabilities": {"code_implementation": 0.9, "quick_question": 0.1}
+                                    },
+                                    "high_risk_domain": {"type": "noul", "noul": 0.05},
+                                    "user_dissatisfied_or_correcting": {"type": "noul", "noul": 0.10},
+                                    "recent_tools_failing_or_unreliable": {"type": "noul", "noul": 0.05},
+                                    "assistant_stalled": {"type": "noul", "noul": 0.02}
+                                },
+                                "usage": {"input_tokens": 111, "output_tokens": 9}
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let judge = TypeSafeJudge::new(TypeSafeConfig {
+            api_key: "ts_test_secret_123456".to_string(),
+            base_url: format!("http://{addr}"),
+            model: "jev-latest".to_string(),
+            pre_route_timeout_ms: 500,
+            post_turn_timeout_ms: 500,
+            pre_route_enabled: true,
+            post_turn_enabled: true,
+            pre_route_shadow_only: false,
+            repo_allowlist: HashSet::new(),
+        })
+        .unwrap();
+
+        let payload = json!({
+            "messages": [{"role": "user", "content": "implement search using Bearer abcdefghijklmnop"}]
+        });
+        let dec = judge
+            .evaluate_pre_route(
+                None,
+                PreRouteContext {
+                    exchange_id: Uuid::new_v4(),
+                    session_id: Some("sess-1"),
+                    trajectory_id: None,
+                    repo: "demo",
+                    task: "engineering",
+                    endpoint: "chat/completions",
+                    payload: &payload,
+                    user_content: "implement search using Bearer abcdefghijklmnop",
+                    is_anthropic: false,
+                },
+            )
+            .await
+            .expect("mock call should succeed");
+
+        assert_eq!(dec.signals.suggested_role, Some(FleetRole::Coder));
+        assert_eq!(
+            seen.auth.lock().unwrap().as_deref(),
+            Some("Bearer ts_test_secret_123456")
+        );
+        let sent_body = seen.body.lock().unwrap().clone().unwrap();
+        assert_eq!(sent_body["model"], "jev-latest");
+        assert!(!sent_body.to_string().contains("abcdefghijklmnop"));
+        assert!(sent_body["questions"]["task_kind"]["criteria"].is_object());
+
+        // Error path surfaces Err cleanly instead of treating error as "no".
+        *seen.fail_next.lock().unwrap() = true;
+        let err = judge
+            .evaluate_pre_route(
+                None,
+                PreRouteContext {
+                    exchange_id: Uuid::new_v4(),
+                    session_id: None,
+                    trajectory_id: None,
+                    repo: "demo",
+                    task: "engineering",
+                    endpoint: "chat/completions",
+                    payload: &payload,
+                    user_content: "continue",
+                    is_anthropic: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500"));
+    }
+}

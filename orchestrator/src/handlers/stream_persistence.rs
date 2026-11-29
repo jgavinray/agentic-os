@@ -113,6 +113,141 @@ pub(crate) async fn persist_stream_completion(completion: StreamCompletionPersis
     } else {
         persist_stream_exchange(&completion, &assistant_content, tool_results).await;
     }
+
+    if completion.loop_anomaly.is_none() {
+        spawn_typesafe_post_turn_evaluation(&completion, &raw, &assistant_content);
+    }
+}
+
+fn spawn_typesafe_post_turn_evaluation(
+    completion: &StreamCompletionPersistence,
+    raw: &str,
+    assistant_content: &str,
+) {
+    let Some(judge) = completion.state.typesafe_judge.clone() else {
+        return;
+    };
+    if !judge.post_turn_enabled(&completion.repo) {
+        return;
+    }
+    let is_anthropic = matches!(
+        completion.response_format,
+        StreamResponseFormat::AnthropicMessages
+    );
+    let endpoint = if is_anthropic {
+        "messages".to_string()
+    } else {
+        "chat/completions".to_string()
+    };
+    let tool_outputs = crate::typesafe_judge::extract_recent_tool_outputs(
+        completion.capture.parsed_request_body.as_ref(),
+        is_anthropic,
+    );
+    let reasoning_tail =
+        crate::typesafe_judge::extract_reasoning_tail_from_sse(raw, is_anthropic, 1200);
+    let stop_reason = crate::sse::optional_stop_reason_from_sse(raw);
+    let fleet_meta = completion
+        .request_metadata
+        .as_ref()
+        .and_then(|m| m.get("fleet_routing"));
+    let backend_id = fleet_meta
+        .and_then(|f| f.get("backend_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let model = fleet_meta
+        .and_then(|f| f.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&completion.state.default_model)
+        .to_string();
+    let escalated = fleet_meta
+        .and_then(|f| f.get("escalated"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let state = completion.state.clone();
+    let exchange_id = completion.capture.exchange_id;
+    let attempt_id = completion.capture.attempt_id;
+    let session_id = completion.session_id.clone();
+    let trajectory = completion.trajectory;
+    let request_event_id = completion.request_event_id;
+    let correlation_id = completion.correlation_id;
+    let repo = completion.repo.clone();
+    let user_content = completion.user_content.clone();
+    let assistant_content = assistant_content.to_string();
+
+    tokio::spawn(async move {
+        let trajectory_id = trajectory.map(|t| t.trajectory_id);
+        let Ok(decision) = judge
+            .evaluate_post_turn(
+                state.capture_pool.as_ref(),
+                crate::typesafe_judge::PostTurnContext {
+                    exchange_id,
+                    attempt_id,
+                    session_id: session_id.as_deref(),
+                    trajectory_id,
+                    repo: &repo,
+                    endpoint: &endpoint,
+                    user_content: &user_content,
+                    assistant_content: &assistant_content,
+                    reasoning_tail: &reasoning_tail,
+                    tool_outputs: &tool_outputs,
+                    stop_reason: stop_reason.as_deref(),
+                    backend_id: &backend_id,
+                    model: &model,
+                    escalated,
+                },
+            )
+            .await
+        else {
+            return;
+        };
+
+        if decision.flag_unverified_completion {
+            if let Some(sid) = session_id {
+                let summary = format!(
+                    "typesafe post-turn flagged unverified completion claim (p={:.2}, outcome={})",
+                    decision.unverified_completion_claim.unwrap_or(0.0),
+                    decision.turn_outcome.as_deref().unwrap_or("unknown"),
+                );
+                let req = AppendEventRequest {
+                    session_id: sid,
+                    repo: repo.clone(),
+                    actor: Some("orchestrator".to_string()),
+                    event_type: "typesafe_post_turn_judgment".to_string(),
+                    summary,
+                    evidence: None,
+                    metadata: Some(serde_json::json!({
+                        "turn_outcome": decision.turn_outcome,
+                        "verification_passed": decision.verification_passed,
+                        "unverified_completion_claim": decision.unverified_completion_claim,
+                        "flag_unverified_completion": true,
+                    })),
+                    correlation_id: trajectory_id.or(correlation_id),
+                    parent_event_id: request_event_id,
+                    trajectory_id,
+                    attempt_index: trajectory.map(|t| t.attempt_index),
+                    event_role: None,
+                    task: None,
+                    error_type: None,
+                    error_description: None,
+                };
+                if let Err(e) = db::append_event_from_request(
+                    &state.pool,
+                    state.embedder.as_deref(),
+                    state.qdrant_url.as_deref(),
+                    &req,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        repo,
+                        "failed to persist typesafe_post_turn_judgment event: {e}"
+                    );
+                }
+            }
+        }
+    });
 }
 
 async fn persist_stream_trajectory_response(
