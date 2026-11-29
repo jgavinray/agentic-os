@@ -66,6 +66,10 @@ pub struct PostTurnDecision {
     pub verification_passed: Option<f64>,
     pub unverified_completion_claim: Option<f64>,
     pub flag_unverified_completion: bool,
+    pub scope_creep: Option<f64>,
+    pub flag_scope_creep: bool,
+    pub request_accomplished: Option<String>,
+    pub request_accomplished_probability: Option<f64>,
     pub decision_taken: String,
 }
 
@@ -179,6 +183,16 @@ pub fn decide_post_turn(resp: &SystemOneResponse) -> PostTurnDecision {
     let unverified_completion_claim = noul_prob(resp, "unverified_completion_claim");
     let flag_unverified_completion =
         unverified_completion_claim.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
+    let scope_creep = noul_prob(resp, "scope_creep");
+    let flag_scope_creep = scope_creep.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
+    let (request_accomplished, request_accomplished_probability) =
+        match choice_answer(resp, "request_accomplished") {
+            Some((choice, _, probs)) => (
+                Some(choice.to_string()),
+                Some(probs.get(choice).copied().unwrap_or(0.0)),
+            ),
+            None => (None, None),
+        };
 
     let decision_taken = if flag_unverified_completion {
         "flag_unverified_completion"
@@ -192,6 +206,10 @@ pub fn decide_post_turn(resp: &SystemOneResponse) -> PostTurnDecision {
         verification_passed,
         unverified_completion_claim,
         flag_unverified_completion,
+        scope_creep,
+        flag_scope_creep,
+        request_accomplished,
+        request_accomplished_probability,
         decision_taken,
     }
 }

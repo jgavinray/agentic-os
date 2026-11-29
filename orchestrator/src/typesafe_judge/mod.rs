@@ -354,6 +354,10 @@ impl TypeSafeJudge {
                         "verification_passed": decision.verification_passed,
                         "unverified_completion_claim": decision.unverified_completion_claim,
                         "flag_unverified_completion": decision.flag_unverified_completion,
+                        "scope_creep": decision.scope_creep,
+                        "flag_scope_creep": decision.flag_scope_creep,
+                        "request_accomplished": decision.request_accomplished,
+                        "request_accomplished_probability": decision.request_accomplished_probability,
                     })),
                     error_message: None,
                 };
