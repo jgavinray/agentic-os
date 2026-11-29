@@ -27,8 +27,17 @@ All durable state is stored on the host filesystem via a read-write bind mount:
 When `TYPESAFE_API_KEY` is configured, the orchestrator optionally calls TypeSafe Jev (`POST https://api.typesafe.ai/v1/systemone`, default model `jev-latest`) while keeping all final routing and escalation truth-table decisions in deterministic Rust code (`orchestrator/src/typesafe_judge/`):
 
 - **Pre-route gate (low-latency):** Runs only on new real user turns, turns with existing error/loop warnings, or every 6th assistant tool hop (`TYPESAFE_PRE_ROUTE_ENABLED=true`). Evaluates atomic `task_kind`, `high_risk_domain`, `user_dissatisfied_or_correcting`, `recent_tools_failing_or_unreliable`, and `assistant_stalled` questions over a redacted sliding window. API timeouts/errors fail open to the deterministic fleet router (`TYPESAFE_PRE_ROUTE_SHADOW_ONLY=true` logs judgments without influencing routing).
-- **Async post-turn flywheel labeler:** Runs out-of-band after stream completion (`TYPESAFE_POST_TURN_ENABLED=true`, zero added request latency) to label `turn_outcome`, `verification_passed`, and `unverified_completion_claim`. Unverified completion claims persist a `typesafe_post_turn_judgment` event so the next turn automatically escalates to a critic or heavier backend.
+- **Async post-turn flywheel labeler:** Runs out-of-band after stream completion (`TYPESAFE_POST_TURN_ENABLED=true`, zero added request latency) using `post_turn_v2` to label `turn_outcome`, `verification_passed`, and `unverified_completion_claim`, plus shadow/telemetry `scope_creep` and `request_accomplished` signals (no prompt rewriting or routing change). Unverified completion claims persist a `typesafe_post_turn_judgment` event so the next turn automatically escalates to a critic or heavier backend.
 - **Full audit capture:** Every call (including errors and redacted `state` + `questions` + raw calibrated probabilities) is persisted in `agentstack_capture.typesafe_judgments` for performance metrics and accuracy auditing. Leaving `TYPESAFE_API_KEY` unset/empty disables all external calls completely.
+
+## Stream Loop Guard & Anti-Loop Defaults
+
+To prevent degenerate reasoning/text spirals from burning context and hitting generation limits (`orchestrator/src/loop_guard.rs`):
+
+- **`StreamLoopWatchdog`:** Monitors rolling SSE `reasoning_content` / `thinking` and `content` tails mid-stream, aborting early on repeated blocks or low unique 8-gram entropy and recording `stream_loop_detected` (`TerminalStatus::Cancelled`).
+- **Empty `length` / `max_tokens` truncation check:** Treats responses that exhaust output tokens inside thinking with zero user content or tool calls as loop signals so subsequent turns escalate off the stuck backend/effort.
+- **Message-history loop detection:** Detects 3+ identical repeated tool calls or consecutive trailing tool errors directly from incoming `messages` (useful for harnesses such as `omp`/`pi` that do not post `/v1/validations`).
+- **`dsv41` anti-loop sampling defaults:** `fleet.json` and `fleet.example.json` configure `tensorfold-dsv41-halo1` with `default_top_p: 0.95`, `default_presence_penalty: 0.15`, `max_output_tokens: 16384`, and `high_context_effort_threshold_tokens: 150000`.
 
 ## Summarizer
 
@@ -93,8 +102,8 @@ rows later when building classifiers or debugging Claude Code compatibility.
 When `TYPESAFE_API_KEY` is set, TypeSafe Jev (`jev-1.14.0`, `provider='typesafe'`)
 drives primary `pre_route` routing/escalation and `post_turn` flywheel labeling.
 When `LFM2D_SHADOW_URL` is also set (default `http://127.0.0.1:8099` in
-`compose.lean.yaml`), every `pre_route` and `post_turn` call fires a
-non-blocking `tokio::spawn` shadow evaluation to the local `lfm2d` daemon
+`compose.lean.yaml`), every `pre_route` and `post_turn` call enqueues a
+non-blocking FIFO shadow evaluation to the local `lfm2d` daemon
 (`LFM2.5-8B-A1B-Q4_K_M`, configured at `8192` adjudicator context on `hyper01`'s
 Tesla T4 with `--state-cache-budget-mib 4096 --chat-checkpoint-budget-mib 1024`)
 over the exact same redacted `state`, logging `provider='lfm2d'` alongside Jev
@@ -368,7 +377,10 @@ Optional:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `FLEET_CONFIG_PATH` | unset | Path to `fleet.json` for direct TensorFold/vLLM/OpenAI routing. |
+| `FLEET_CONFIG_JSON` | unset | Inline JSON string alternative to `FLEET_CONFIG_PATH`. |
 | `PREFIX_MODE` | `strict` (when fleet is configured) | `strict` preserves KV prefix cache; `legacy` enables prompt/tool rewriting. |
+| `STARTUP_BACKFILL_BLOCKING` | `false` | Runs startup backfills before binding `:8088` when `true`; background by default. |
+| `LITELLM_REQUEST_TIMEOUT_SECS` | `300` (`900` in `compose.lean.yaml`) | Upstream HTTP request timeout in seconds (non-streaming requests). |
 | `STREAM_HEARTBEAT_INTERVAL_MS` | `2000` | SSE heartbeat interval during long prefills / slow thinking gaps. |
 | `STREAM_STATUS_IN_REASONING` | `true` (when fleet is configured) | Emits `[agentic-os]` routing & prefill ticks into `reasoning_content` / Anthropic `thinking`. |
 | `TYPESAFE_API_KEY` | unset | Enables optional TypeSafe Jev (`POST /v1/systemone`) escalation & flywheel judgments when set. |
@@ -391,7 +403,7 @@ Optional:
 | `API_KEYS` | `agent-os,agentic-os` | Semicolon-delimited `token,namespace` entries. |
 | `DEFAULT_MODEL` | `qwen36-35b-heretic` | Canonical model sent to LiteLLM. |
 | `DEFAULT_TASK` | `engineering` | Task label when no header is provided. |
-| `SUMMARIZER_ENABLED` | `true` | Enables the background summarizer loop. |
+| `SUMMARIZER_ENABLED` | `true` when `SUMMARIZER_BASE_URL` is set, else `false` | Enables the background summarizer loop. |
 | `SUMMARIZER_BASE_URL` | Compose: `http://summarizer:8080/v1`; otherwise `LITELLM_URL` | OpenAI-compatible summarizer endpoint. |
 | `SUMMARIZER_MODEL` | Compose: `qwen2.5-3b-instruct-q4_k_m`; otherwise `DEFAULT_MODEL` | Model name sent to the summarizer endpoint. |
 | `SUMMARIZER_KEY` | unset | Optional bearer token for the summarizer endpoint. |
