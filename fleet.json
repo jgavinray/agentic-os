@@ -14,7 +14,7 @@
         "zai-org/GLM-5.3-Flash"
       ],
       "family": "glm53_flash",
-      "roles": ["fast", "subagent", "coder"],
+      "roles": ["coder"],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://192.168.0.43:8020/metrics",
       "max_model_len": 524288,
@@ -77,6 +77,31 @@
       "default_temperature": 0.7,
       "min_temperature": 0.6,
       "supports_anthropic_messages": false,
+      "enabled": true
+    },
+    {
+      "id": "tensorfold-inkling2-mini",
+      "kind": "tensorfold",
+      "base_url": "http://192.168.0.180:8888/v1",
+      "api_key": "local",
+      "model": "Inkling-2-Mini",
+      "aliases": [
+        "inkling",
+        "inkling2",
+        "inkling2-mini",
+        "Inkling-2-Mini"
+      ],
+      "family": "qwen38_flash",
+      "roles": ["fast", "subagent"],
+      "prefix_mode": "strict",
+      "vllm_metrics_url": "http://192.168.0.180:8888/metrics",
+      "max_model_len": 262144,
+      "max_prompt_len_fraction": 0.75,
+      "default_temperature": 0.7,
+      "min_temperature": 0.6,
+      "default_top_k": 40,
+      "max_top_k": 56,
+      "supports_anthropic_messages": true,
       "enabled": true
     }
   ],
