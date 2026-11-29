@@ -64,7 +64,6 @@ services:
       LFM2D_SHADOW_URL: "${LFM2D_SHADOW_URL:-http://127.0.0.1:8099}"
       LFM2D_SHADOW_TIMEOUT_MS: "${LFM2D_SHADOW_TIMEOUT_MS:-30000}"
       LFM2D_SHADOW_USE_CACHE: "${LFM2D_SHADOW_USE_CACHE:-true}"
-      LFM2D_SHADOW_QUEUE_CAPACITY: "${LFM2D_SHADOW_QUEUE_CAPACITY:-512}"
       RUST_LOG: "${RUST_LOG:-orchestrator=info}"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8088/health"]
