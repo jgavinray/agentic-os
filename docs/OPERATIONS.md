@@ -131,6 +131,78 @@ ORDER BY ts.created_at DESC
 LIMIT 25;
 ```
 
+#### Adding Questions and Extending the Decision Engine
+
+Both providers feed into the exact same deterministic truth table, so new
+routing or post-turn signals only require updating four files under
+`orchestrator/src/typesafe_judge/`:
+
+1. **`orchestrator/src/typesafe_judge/state_builder.rs`**: Sliding-window state
+   builders (`build_pre_route_state`, `build_post_turn_state`) and secret
+   redaction (`redact_secrets`). Any new state field added here is sent
+   identically to both Jev and `lfm2d`.
+2. **`orchestrator/src/typesafe_judge/questions.rs`**: TypeSafe Jev question
+   definitions (`pre_route_questions()`, `post_turn_questions()`), version tags
+   (`PRE_ROUTE_QUESTIONS_VERSION`, `POST_TURN_QUESTIONS_VERSION`), and shared
+   calibration thresholds (`NOUL_YES_THRESHOLD`, `CHOICE_MIN_PROBABILITY`).
+3. **`orchestrator/src/typesafe_judge/lfm2d_shadow.rs`**: Mirror the TypeSafe
+   change in `LFM2D_PRE_ROUTE_SPEC_JSON` or `LFM2D_POST_TURN_SPEC_JSON`:
+   - Add `"<field>": { "type": "string", "description": "...", "enum": [...] }`
+     (use `["yes", "no"]` for TypeSafe `noul` questions, or an explicit
+     snake_case enum list matching TypeSafe for `choice` questions).
+   - Add `"<field>"` to `required` in exact property order, append it to
+     `PRE_ROUTE_CHOICE_FIELDS` or `POST_TURN_CHOICE_FIELDS` (and update
+     `is_multi_choice_field()` if it is multi-choice), and bump
+     `LFM2D_PRE_ROUTE_VERSION` or `LFM2D_POST_TURN_VERSION`.
+   - Update `lfm2d_to_systemone()` only if adding a new non-binary score/choice
+     type beyond `yes`/`no` and `task_kind`/`turn_outcome`.
+4. **`orchestrator/src/typesafe_judge/decision.rs`**: Wire the field into
+   `decide_pre_route()` or `decide_post_turn()` and `JudgeEscalationSignals`.
+   Both `jev-1.14.0` and `lfm2d` pick up the new rule automatically.
+
+Preserve these `lfm2d`-specific invariants when editing specs:
+
+- **Raw JSON constants & key order**: Keep `LFM2D_*_SPEC_JSON` as raw string
+  literals (never `serde_json::json!()`, which sorts keys alphabetically), with
+  `properties` keys ordered identically to `required` and
+  `additionalProperties: false` — `lfm2d` hashes exact bytes for spec `id` and
+  walks `required` sequentially.
+- **Describe-then-read ordering**: Keep the leading `gist` string field first
+  in `required` so `lfm2d` grounds the state before reading choice probabilities.
+- **Runtime cache & input sanitization**: `lfm2d` holds up to 8 runtime-uploaded
+  specs (LRU) and auto-reuploads on `404`. `format_lfm2d_input()` keeps
+  `state.input` single-line and strips control tokens (`<|im_start|>`,
+  `<|im_end|>`, `<think>`, etc.).
+- **Calibration checks**: Inspect
+  `decision_metadata->'lfm2d_diagnostics'->'field_metrics'->'<field>'` for
+  `sequence_mass` (near `0.0` indicates natural selection; deeply negative
+  indicates grammar-forced completion) and `margin` before promoting any `lfm2d`
+  signal.
+
+Summarize agreement rate and median latency across versions in `agentstack_capture`:
+
+```sql
+SELECT
+    ts.phase,
+    ts.questions_version AS ts_version,
+    lfm.questions_version AS lfm_version,
+    COUNT(*) AS paired_evals,
+    ROUND(100.0 * AVG((ts.decision_taken = lfm.decision_taken)::int), 1) AS decision_agree_pct,
+    ROUND(100.0 * AVG((ts.decision_metadata->>'task_kind' = lfm.decision_metadata->>'task_kind')::int), 1) AS task_kind_agree_pct,
+    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ts.latency_ms) AS ts_p50_ms,
+    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY lfm.latency_ms) AS lfm_p50_ms
+FROM typesafe_judgments ts
+JOIN typesafe_judgments lfm
+  ON lfm.exchange_id = ts.exchange_id
+ AND lfm.phase = ts.phase
+WHERE ts.provider = 'typesafe'
+  AND lfm.provider = 'lfm2d'
+  AND ts.http_status = 200
+  AND lfm.http_status = 200
+GROUP BY 1, 2, 3
+ORDER BY 1, 2;
+```
+
 ## Migrations
 
 Schema migrations are embedded with refinery from `orchestrator/migrations/`. The first migration is the baseline schema. On legacy databases created by the old bootstrap DDL, the orchestrator detects the existing tables and marks the baseline as applied without rerunning it.
