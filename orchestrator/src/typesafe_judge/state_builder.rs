@@ -64,6 +64,10 @@ fn is_synthetic_user_wrapper(text: &str) -> bool {
     trimmed.is_empty()
         || trimmed.starts_with("<system-reminder>")
         || trimmed.starts_with("<system-notice>")
+        || trimmed.starts_with("<recap>")
+        || trimmed.starts_with("<title-request>")
+        || trimmed.starts_with("<composer-prediction>")
+        || trimmed.starts_with("Context replaced.")
 }
 
 fn extract_text(val: Option<&Value>) -> String {

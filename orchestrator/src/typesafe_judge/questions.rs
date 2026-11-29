@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const PRE_ROUTE_QUESTIONS_VERSION: &str = "pre_route_v1";
-pub const POST_TURN_QUESTIONS_VERSION: &str = "post_turn_v2";
+pub const POST_TURN_QUESTIONS_VERSION: &str = "post_turn_v3";
 
 pub const NOUL_YES_THRESHOLD: f64 = 0.70;
 pub const NOUL_NO_THRESHOLD: f64 = 0.30;
@@ -68,6 +68,7 @@ pub fn post_turn_questions() -> Value {
             "criteria": {
                 "answered_question": "The assistant directly answered a user question without needing further tool execution",
                 "progressed": "The assistant executed useful inspection, edits, or tests that moved the task forward",
+                "intermediate_tool_hop": "The turn ended only to invoke tools or hand control back for the next step (stop_reason `tool_calls`); the work is neither finished nor failed",
                 "completed_task": "The requested work is finished with supporting verification or clean output",
                 "stalled": "The assistant spun in circles, truncated in reasoning without output, or made no forward progress",
                 "errored": "The turn ended in unresolved tool failures or an aborted generation"
