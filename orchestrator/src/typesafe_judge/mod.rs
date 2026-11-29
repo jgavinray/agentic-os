@@ -1,4 +1,5 @@
 pub mod decision;
+pub mod lfm2d_shadow;
 pub mod questions;
 pub mod state_builder;
 pub mod store;
@@ -17,6 +18,7 @@ pub use decision::{
     decide_post_turn, decide_pre_route, JudgeEscalationSignals, PostTurnDecision,
     PreRouteDecision, SystemOneAnswer, SystemOneResponse, SystemOneUsage,
 };
+pub use lfm2d_shadow::{Lfm2dShadowClient, Lfm2dShadowConfig, ShadowEvalContext};
 pub use questions::{
     post_turn_questions, pre_route_questions, questions_sha256, POST_TURN_QUESTIONS_VERSION,
     PRE_ROUTE_QUESTIONS_VERSION,
@@ -44,6 +46,7 @@ pub struct TypeSafeConfig {
     pub post_turn_enabled: bool,
     pub pre_route_shadow_only: bool,
     pub repo_allowlist: HashSet<String>,
+    pub lfm2d_shadow: Option<Lfm2dShadowConfig>,
 }
 
 impl TypeSafeConfig {
@@ -63,6 +66,7 @@ impl TypeSafeConfig {
         let post_turn_enabled = startup_env::bool_env("TYPESAFE_POST_TURN_ENABLED", true);
         let pre_route_shadow_only = startup_env::bool_env("TYPESAFE_PRE_ROUTE_SHADOW_ONLY", false);
         let repo_allowlist = startup_env::comma_list_env("TYPESAFE_REPO_ALLOWLIST");
+        let lfm2d_shadow = Lfm2dShadowConfig::from_env();
         Some(Self {
             api_key,
             base_url,
@@ -73,6 +77,7 @@ impl TypeSafeConfig {
             post_turn_enabled,
             pre_route_shadow_only,
             repo_allowlist,
+            lfm2d_shadow,
         })
     }
 }
@@ -114,6 +119,7 @@ pub struct TypeSafeJudge {
     pre_route_sha256: String,
     post_turn_questions: Value,
     post_turn_sha256: String,
+    lfm2d_shadow: Option<Lfm2dShadowClient>,
 }
 
 impl TypeSafeJudge {
@@ -126,6 +132,10 @@ impl TypeSafeJudge {
         let pre_sha = questions_sha256(&pre_q);
         let post_q = post_turn_questions();
         let post_sha = questions_sha256(&post_q);
+        let lfm2d_shadow = config
+            .lfm2d_shadow
+            .clone()
+            .map(|cfg| Lfm2dShadowClient::new(cfg, http.clone()));
         Ok(Self {
             config,
             http,
@@ -133,11 +143,16 @@ impl TypeSafeJudge {
             pre_route_sha256: pre_sha,
             post_turn_questions: post_q,
             post_turn_sha256: post_sha,
+            lfm2d_shadow,
         })
     }
 
     pub fn model(&self) -> &str {
         &self.config.model
+    }
+
+    pub fn lfm2d_shadow_url(&self) -> Option<&str> {
+        self.lfm2d_shadow.as_ref().map(Lfm2dShadowClient::base_url)
     }
 
     pub fn repo_allowed(&self, repo: &str) -> bool {
@@ -176,6 +191,20 @@ impl TypeSafeJudge {
             ctx.repo,
             ctx.task,
         );
+        if let (Some(shadow), Some(pool)) = (&self.lfm2d_shadow, capture_pool) {
+            shadow.spawn_pre_route(
+                pool.clone(),
+                ShadowEvalContext {
+                    exchange_id: ctx.exchange_id,
+                    attempt_id: None,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: ctx.repo.to_string(),
+                    endpoint: ctx.endpoint.to_string(),
+                    state: state.clone(),
+                },
+            );
+        }
         let request_payload = json!({
             "model": self.config.model,
             "state": state,
@@ -194,6 +223,7 @@ impl TypeSafeJudge {
                 let record = TypeSafeJudgmentRecord {
                     judgment_id: Uuid::new_v4(),
                     phase: "pre_route".to_string(),
+                    provider: "typesafe".to_string(),
                     exchange_id: Some(ctx.exchange_id),
                     attempt_id: None,
                     trajectory_id: ctx.trajectory_id,
@@ -227,6 +257,7 @@ impl TypeSafeJudge {
                 let record = TypeSafeJudgmentRecord {
                     judgment_id: Uuid::new_v4(),
                     phase: "pre_route".to_string(),
+                    provider: "typesafe".to_string(),
                     exchange_id: Some(ctx.exchange_id),
                     attempt_id: None,
                     trajectory_id: ctx.trajectory_id,
@@ -268,6 +299,20 @@ impl TypeSafeJudge {
             ctx.model,
             ctx.escalated,
         );
+        if let (Some(shadow), Some(pool)) = (&self.lfm2d_shadow, capture_pool) {
+            shadow.spawn_post_turn(
+                pool.clone(),
+                ShadowEvalContext {
+                    exchange_id: ctx.exchange_id,
+                    attempt_id: ctx.attempt_id,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: ctx.repo.to_string(),
+                    endpoint: ctx.endpoint.to_string(),
+                    state: state.clone(),
+                },
+            );
+        }
         let request_payload = json!({
             "model": self.config.model,
             "state": state,
@@ -286,6 +331,7 @@ impl TypeSafeJudge {
                 let record = TypeSafeJudgmentRecord {
                     judgment_id: Uuid::new_v4(),
                     phase: "post_turn".to_string(),
+                    provider: "typesafe".to_string(),
                     exchange_id: Some(ctx.exchange_id),
                     attempt_id: ctx.attempt_id,
                     trajectory_id: ctx.trajectory_id,
@@ -318,6 +364,7 @@ impl TypeSafeJudge {
                 let record = TypeSafeJudgmentRecord {
                     judgment_id: Uuid::new_v4(),
                     phase: "post_turn".to_string(),
+                    provider: "typesafe".to_string(),
                     exchange_id: Some(ctx.exchange_id),
                     attempt_id: ctx.attempt_id,
                     trajectory_id: ctx.trajectory_id,
@@ -589,6 +636,7 @@ mod tests {
             post_turn_enabled: true,
             pre_route_shadow_only: false,
             repo_allowlist: HashSet::new(),
+            lfm2d_shadow: None,
         })
         .unwrap();
 
