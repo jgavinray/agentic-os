@@ -207,6 +207,32 @@ GROUP BY 1, 2, 3
 ORDER BY 1, 2;
 ```
 
+Compare `post_turn` scope-creep and goal-accomplishment shadow telemetry (`post_turn_v2` vs `lfm2d_post_turn_v2`):
+
+```sql
+SELECT
+    ts.created_at,
+    ts.repo,
+    ts.exchange_id,
+    (ts.decision_metadata->>'scope_creep')::numeric AS ts_scope_creep,
+    (ts.decision_metadata->>'flag_scope_creep')::boolean AS ts_flag_scope,
+    ts.decision_metadata->>'request_accomplished' AS ts_accomplished,
+    (lfm.decision_metadata->>'scope_creep')::numeric AS lfm_scope_creep,
+    (lfm.decision_metadata->>'flag_scope_creep')::boolean AS lfm_flag_scope,
+    lfm.decision_metadata->>'request_accomplished' AS lfm_accomplished,
+    lfm.decision_metadata->'lfm2d_diagnostics'->'described'->0->>'value' AS lfm_gist
+FROM typesafe_judgments ts
+JOIN typesafe_judgments lfm
+  ON lfm.exchange_id = ts.exchange_id
+ AND lfm.phase = 'post_turn'
+WHERE ts.phase = 'post_turn'
+  AND ts.provider = 'typesafe'
+  AND lfm.provider = 'lfm2d'
+  AND ts.questions_version = 'post_turn_v2'
+ORDER BY ts.created_at DESC
+LIMIT 25;
+```
+
 ## Migrations
 
 Schema migrations are embedded with refinery from `orchestrator/migrations/`. The first migration is the baseline schema. On legacy databases created by the old bootstrap DDL, the orchestrator detects the existing tables and marks the baseline as applied without rerunning it.
