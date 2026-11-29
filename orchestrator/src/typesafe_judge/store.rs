@@ -9,6 +9,7 @@ pub async fn init(pool: &Pool) -> Result<(), anyhow::Error> {
             judgment_id UUID PRIMARY KEY,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             phase TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'typesafe',
             exchange_id UUID,
             attempt_id UUID,
             trajectory_id UUID,
@@ -29,6 +30,8 @@ pub async fn init(pool: &Pool) -> Result<(), anyhow::Error> {
             decision_metadata JSONB,
             error_message TEXT
         );
+        ALTER TABLE typesafe_judgments
+            ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'typesafe';
         CREATE INDEX IF NOT EXISTS typesafe_judgments_created_at_idx
             ON typesafe_judgments(created_at DESC);
         CREATE INDEX IF NOT EXISTS typesafe_judgments_exchange_id_idx
@@ -36,7 +39,9 @@ pub async fn init(pool: &Pool) -> Result<(), anyhow::Error> {
         CREATE INDEX IF NOT EXISTS typesafe_judgments_trajectory_id_idx
             ON typesafe_judgments(trajectory_id);
         CREATE INDEX IF NOT EXISTS typesafe_judgments_phase_repo_idx
-            ON typesafe_judgments(phase, repo, created_at DESC);",
+            ON typesafe_judgments(phase, repo, created_at DESC);
+        CREATE INDEX IF NOT EXISTS typesafe_judgments_exchange_phase_provider_idx
+            ON typesafe_judgments(exchange_id, phase, provider);",
     )
     .await?;
     Ok(())
@@ -46,6 +51,7 @@ pub async fn init(pool: &Pool) -> Result<(), anyhow::Error> {
 pub struct TypeSafeJudgmentRecord {
     pub judgment_id: Uuid,
     pub phase: String,
+    pub provider: String,
     pub exchange_id: Option<Uuid>,
     pub attempt_id: Option<Uuid>,
     pub trajectory_id: Option<Uuid>,
@@ -71,15 +77,16 @@ pub async fn insert(pool: &Pool, record: &TypeSafeJudgmentRecord) -> Result<(), 
     let conn = pool.get().await?;
     conn.execute(
         "INSERT INTO typesafe_judgments
-         (judgment_id, phase, exchange_id, attempt_id, trajectory_id, session_id, repo,
+         (judgment_id, phase, provider, exchange_id, attempt_id, trajectory_id, session_id, repo,
           endpoint, model_requested, model_resolved, questions_version, questions_sha256,
           request_payload, response_payload, http_status, latency_ms, input_tokens,
           output_tokens, decision_taken, decision_metadata, error_message)
          VALUES
-         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
         &[
             &record.judgment_id,
             &record.phase,
+            &record.provider,
             &record.exchange_id,
             &record.attempt_id,
             &record.trajectory_id,

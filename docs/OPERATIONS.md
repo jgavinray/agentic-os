@@ -88,6 +88,49 @@ This capture database is evidence for harness development, not context memory.
 The context compiler does not read from it. Derive bounded features from capture
 rows later when building classifiers or debugging Claude Code compatibility.
 
+### Parallel System One Judge Capture (`jev-1.14.0` vs `lfm2d`)
+
+When `TYPESAFE_API_KEY` is set, TypeSafe Jev (`jev-1.14.0`, `provider='typesafe'`)
+drives primary `pre_route` routing/escalation and `post_turn` flywheel labeling.
+When `LFM2D_SHADOW_URL` is also set (default `http://127.0.0.1:8099` in
+`compose.lean.yaml`), every `pre_route` and `post_turn` call fires a
+non-blocking `tokio::spawn` shadow evaluation to the local `lfm2d` daemon
+(`LFM2.5-8B-A1B-Q4_K_M`, configured at `8192` adjudicator context on `hyper01`'s
+Tesla T4 with `--state-cache-budget-mib 4096 --chat-checkpoint-budget-mib 1024`)
+over the exact same redacted `state`, logging `provider='lfm2d'` alongside Jev
+without adding latency to foreground requests.
+
+Compare paired judgments side by side in `agentstack_capture`:
+
+```sql
+SELECT
+    ts.created_at,
+    ts.repo,
+    ts.exchange_id,
+    ts.phase,
+    ts.model_resolved AS ts_model,
+    ts.http_status AS ts_status,
+    ts.latency_ms AS ts_ms,
+    ts.decision_taken AS ts_decision,
+    ts.decision_metadata->>'task_kind' AS ts_task_kind,
+    lfm.model_resolved AS lfm_model,
+    lfm.http_status AS lfm_status,
+    lfm.latency_ms AS lfm_ms,
+    lfm.decision_taken AS lfm_decision,
+    lfm.decision_metadata->>'task_kind' AS lfm_task_kind,
+    lfm.decision_metadata->'lfm2d_diagnostics'->'field_metrics'->'task_kind'->>'sequence_mass' AS lfm_seq_mass,
+    lfm.decision_metadata->'lfm2d_diagnostics'->'field_metrics'->'task_kind'->>'margin' AS lfm_margin,
+    lfm.decision_metadata->'lfm2d_diagnostics'->'described'->0->>'value' AS lfm_gist
+FROM typesafe_judgments ts
+JOIN typesafe_judgments lfm
+  ON lfm.exchange_id = ts.exchange_id
+ AND lfm.phase = ts.phase
+WHERE ts.provider = 'typesafe'
+  AND lfm.provider = 'lfm2d'
+ORDER BY ts.created_at DESC
+LIMIT 25;
+```
+
 ## Migrations
 
 Schema migrations are embedded with refinery from `orchestrator/migrations/`. The first migration is the baseline schema. On legacy databases created by the old bootstrap DDL, the orchestrator detects the existing tables and marks the baseline as applied without rerunning it.
@@ -234,6 +277,9 @@ Optional:
 | `TYPESAFE_POST_TURN_ENABLED` | `true` | Enables async post-turn flywheel labeling and unverified-claim detection. |
 | `TYPESAFE_PRE_ROUTE_SHADOW_ONLY` | `false` | Logs pre-route Jev judgments to `typesafe_judgments` without altering routing decisions. |
 | `TYPESAFE_REPO_ALLOWLIST` | unset | Optional comma-separated repo filter for TypeSafe calls (empty allows all repos). |
+| `LFM2D_SHADOW_URL` | unset (`http://127.0.0.1:8099` in `compose.lean.yaml`) | Base URL for async non-blocking `lfm2d` (`/v1/opinion`) shadow judgments alongside TypeSafe Jev. |
+| `LFM2D_SHADOW_TIMEOUT_MS` | `15000` | Request timeout in ms for background `lfm2d` shadow calls (minimum `500`). |
+| `LFM2D_SHADOW_USE_CACHE` | `true` | Enables `lfm2d` state/described KV cache reuse across turns. |
 | `CAPTURE_POSTGRES_DB` | `agentstack_capture` | Capture database dumped/restored by `scripts/backup.sh` and `scripts/restore.sh`. |
 | `INCLUDE_QDRANT` | `auto` | Controls Qdrant snapshots in `scripts/backup.sh` (`auto`, `true`, `false`). |
 
