@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
 use crate::startup::env as startup_env;
@@ -21,9 +21,10 @@ pub const LFM2D_MODEL_REQUESTED: &str = "lfm2d-opinion";
 pub const LFM2D_PRE_ROUTE_VERSION: &str = "lfm2d_pre_route_v1";
 pub const LFM2D_POST_TURN_VERSION: &str = "lfm2d_post_turn_v1";
 
-const DEFAULT_LFM2D_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_LFM2D_TIMEOUT_MS: u64 = 30_000;
 const MIN_LFM2D_TIMEOUT_MS: u64 = 500;
-const MAX_LFM2D_INFLIGHT: usize = 2;
+const DEFAULT_LFM2D_QUEUE_CAPACITY: usize = 512;
+const MIN_LFM2D_QUEUE_CAPACITY: usize = 16;
 
 /// Exact-byte opinion spec for pre-route classification & escalation.
 /// Key order inside `properties` MUST match `required` because lfm2d hashes
@@ -162,6 +163,7 @@ pub struct Lfm2dShadowConfig {
     pub base_url: String,
     pub timeout_ms: u64,
     pub use_cache: bool,
+    pub queue_capacity: usize,
 }
 
 impl Lfm2dShadowConfig {
@@ -173,10 +175,16 @@ impl Lfm2dShadowConfig {
             MIN_LFM2D_TIMEOUT_MS,
         );
         let use_cache = startup_env::bool_env("LFM2D_SHADOW_USE_CACHE", true);
+        let queue_capacity = startup_env::parsed_env_min(
+            "LFM2D_SHADOW_QUEUE_CAPACITY",
+            DEFAULT_LFM2D_QUEUE_CAPACITY,
+            MIN_LFM2D_QUEUE_CAPACITY,
+        );
         Some(Self {
             base_url,
             timeout_ms,
             use_cache,
+            queue_capacity,
         })
     }
 }
@@ -412,28 +420,76 @@ fn build_lfm2d_diagnostics(resp: &Lfm2dOpinionResponse) -> Value {
     })
 }
 
-#[derive(Clone)]
-pub struct Lfm2dShadowClient {
+struct QueuedShadowEval {
+    pool: Pool,
+    phase: ShadowPhase,
+    ctx: ShadowEvalContext,
+    enqueued_at: Instant,
+}
+
+fn attach_queue_wait_ms(record: &mut TypeSafeJudgmentRecord, queue_wait_ms: i64) {
+    match &mut record.decision_metadata {
+        Some(Value::Object(meta)) => {
+            if let Some(Value::Object(diag)) = meta.get_mut("lfm2d_diagnostics") {
+                diag.insert("orchestrator_queue_wait_ms".to_string(), json!(queue_wait_ms));
+            } else {
+                meta.insert("orchestrator_queue_wait_ms".to_string(), json!(queue_wait_ms));
+            }
+        }
+        _ => {
+            record.decision_metadata = Some(json!({
+                "orchestrator_queue_wait_ms": queue_wait_ms,
+            }));
+        }
+    }
+}
+
+fn spawn_worker_with<F, Fut>(
+    core: Arc<Lfm2dShadowCore>,
+    mut rx: mpsc::Receiver<QueuedShadowEval>,
+    mut on_record: F,
+) where
+    F: FnMut(Pool, TypeSafeJudgmentRecord) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    tokio::spawn(async move {
+        while let Some(item) = rx.recv().await {
+            let queue_wait_ms = item.enqueued_at.elapsed().as_millis() as i64;
+            let mut record = core.evaluate_record(item.phase, item.ctx).await;
+            attach_queue_wait_ms(&mut record, queue_wait_ms);
+            on_record(item.pool, record).await;
+        }
+    });
+}
+
+struct Lfm2dShadowCore {
     config: Lfm2dShadowConfig,
     http: reqwest::Client,
-    pre_route_spec_id: Arc<RwLock<Option<String>>>,
-    post_turn_spec_id: Arc<RwLock<Option<String>>>,
-    inflight: Arc<Semaphore>,
+    pre_route_spec_id: RwLock<Option<String>>,
+    post_turn_spec_id: RwLock<Option<String>>,
+}
+
+#[derive(Clone)]
+pub struct Lfm2dShadowClient {
+    core: Arc<Lfm2dShadowCore>,
+    queue_tx: Arc<OnceLock<mpsc::Sender<QueuedShadowEval>>>,
 }
 
 impl Lfm2dShadowClient {
     pub fn new(config: Lfm2dShadowConfig, http: reqwest::Client) -> Self {
         Self {
-            config,
-            http,
-            pre_route_spec_id: Arc::new(RwLock::new(None)),
-            post_turn_spec_id: Arc::new(RwLock::new(None)),
-            inflight: Arc::new(Semaphore::new(MAX_LFM2D_INFLIGHT)),
+            core: Arc::new(Lfm2dShadowCore {
+                config,
+                http,
+                pre_route_spec_id: RwLock::new(None),
+                post_turn_spec_id: RwLock::new(None),
+            }),
+            queue_tx: Arc::new(OnceLock::new()),
         }
     }
 
     pub fn base_url(&self) -> &str {
-        &self.config.base_url
+        &self.core.config.base_url
     }
 
     pub fn spawn_pre_route(&self, pool: Pool, ctx: ShadowEvalContext) {
@@ -444,25 +500,49 @@ impl Lfm2dShadowClient {
         self.spawn_phase(pool, ShadowPhase::PostTurn, ctx);
     }
 
-    fn spawn_phase(&self, pool: Pool, phase: ShadowPhase, ctx: ShadowEvalContext) {
-        let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
-            tracing::debug!(
-                phase = phase.as_str(),
-                exchange_id = %ctx.exchange_id,
-                "lfm2d shadow concurrency saturated; skipping shadow capture"
-            );
-            return;
-        };
-
-        let client = self.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let record = client.evaluate_record(phase, ctx).await;
-            insert_best_effort(Some(&pool), record).await;
-        });
+    fn sender(&self) -> &mpsc::Sender<QueuedShadowEval> {
+        self.queue_tx.get_or_init(|| {
+            let (tx, rx) = mpsc::channel(self.core.config.queue_capacity);
+            let core = Arc::clone(&self.core);
+            spawn_worker_with(core, rx, |pool, record| async move {
+                insert_best_effort(Some(&pool), record).await;
+            });
+            tx
+        })
     }
 
-    fn spec_slot(&self, phase: ShadowPhase) -> &Arc<RwLock<Option<String>>> {
+    fn spawn_phase(&self, pool: Pool, phase: ShadowPhase, ctx: ShadowEvalContext) {
+        let item = QueuedShadowEval {
+            pool,
+            phase,
+            ctx,
+            enqueued_at: Instant::now(),
+        };
+        if let Err(err) = self.sender().try_send(item) {
+            let reason = match err {
+                mpsc::error::TrySendError::Full(_) => "queue_full",
+                mpsc::error::TrySendError::Closed(_) => "queue_closed",
+            };
+            tracing::warn!(
+                phase = phase.as_str(),
+                reason,
+                queue_capacity = self.core.config.queue_capacity,
+                "lfm2d shadow FIFO queue dropped item"
+            );
+        }
+    }
+
+    pub async fn evaluate_record(
+        &self,
+        phase: ShadowPhase,
+        ctx: ShadowEvalContext,
+    ) -> TypeSafeJudgmentRecord {
+        self.core.evaluate_record(phase, ctx).await
+    }
+}
+
+impl Lfm2dShadowCore {
+    fn spec_slot(&self, phase: ShadowPhase) -> &RwLock<Option<String>> {
         match phase {
             ShadowPhase::PreRoute => &self.pre_route_spec_id,
             ShadowPhase::PostTurn => &self.post_turn_spec_id,
@@ -977,6 +1057,7 @@ mod tests {
                 base_url: format!("http://{addr}"),
                 timeout_ms: 2000,
                 use_cache: true,
+                queue_capacity: 64,
             },
             reqwest::Client::new(),
         );
@@ -1019,5 +1100,128 @@ mod tests {
             meta["lfm2d_diagnostics"]["field_metrics"]["task_kind"]["sequence_mass"],
             -0.0005
         );
+    }
+
+    #[tokio::test]
+    async fn fifo_worker_drains_burst_sequentially_with_queue_wait_metadata() {
+        #[derive(Clone, Default)]
+        struct BurstMock {
+            inflight: Arc<AtomicUsize>,
+            max_inflight: Arc<AtomicUsize>,
+            opinion_calls: Arc<AtomicUsize>,
+        }
+
+        let state = BurstMock::default();
+        let app = Router::new()
+            .route(
+                "/v1/opinion/specs",
+                post(|| async move {
+                    (StatusCode::CREATED, Json(json!({ "id": "spec-burst" })))
+                }),
+            )
+            .route(
+                "/v1/opinion",
+                post(|State(st): State<BurstMock>| async move {
+                    let now_active = st.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    st.max_inflight.fetch_max(now_active, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    st.inflight.fetch_sub(1, Ordering::SeqCst);
+                    st.opinion_calls.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "model_id": "LFM2.5-8B-A1B-Q4_K_M",
+                            "described": [{"field": "gist", "value": "burst check"}],
+                            "answers": [
+                                {"field": "task_kind", "options": [{"option": "quick_question", "prob": 0.9}], "sequence_mass": -0.001, "margin": 0.8},
+                                {"field": "high_risk_domain", "options": [{"option": "yes", "prob": 0.01}, {"option": "no", "prob": 0.99}]},
+                                {"field": "user_dissatisfied_or_correcting", "options": [{"option": "yes", "prob": 0.01}, {"option": "no", "prob": 0.99}]},
+                                {"field": "recent_tools_failing_or_unreliable", "options": [{"option": "yes", "prob": 0.01}, {"option": "no", "prob": 0.99}]},
+                                {"field": "assistant_stalled", "options": [{"option": "yes", "prob": 0.01}, {"option": "no", "prob": 0.99}]}
+                            ],
+                            "prompt_tokens": 200,
+                            "described_tokens": 5
+                        })),
+                    )
+                }),
+            )
+            .with_state(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Lfm2dShadowClient::new(
+            Lfm2dShadowConfig {
+                base_url: format!("http://{addr}"),
+                timeout_ms: 5000,
+                use_cache: true,
+                queue_capacity: 16,
+            },
+            reqwest::Client::new(),
+        );
+
+        let mut pg_cfg = deadpool_postgres::Config::default();
+        pg_cfg.host = Some("127.0.0.1".to_string());
+        pg_cfg.dbname = Some("test_dummy".to_string());
+        let dummy_pool = pg_cfg
+            .create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel(16);
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        spawn_worker_with(Arc::clone(&client.core), rx, move |_pool, record| {
+            let done_tx = done_tx.clone();
+            async move {
+                let _ = done_tx.send(record);
+            }
+        });
+
+        let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+        for id in &ids {
+            tx.try_send(QueuedShadowEval {
+                pool: dummy_pool.clone(),
+                phase: ShadowPhase::PreRoute,
+                ctx: ShadowEvalContext {
+                    exchange_id: *id,
+                    attempt_id: None,
+                    trajectory_id: None,
+                    session_id: None,
+                    repo: "val-fifo".to_string(),
+                    endpoint: "chat/completions".to_string(),
+                    state: json!({"latest_user_message": "burst"}),
+                },
+                enqueued_at: Instant::now(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let mut received = Vec::new();
+        while let Some(rec) = done_rx.recv().await {
+            received.push(rec);
+        }
+
+        assert_eq!(state.max_inflight.load(Ordering::SeqCst), 1);
+        assert_eq!(state.opinion_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(received.len(), 4);
+        for (i, rec) in received.iter().enumerate() {
+            assert_eq!(rec.exchange_id, Some(ids[i]));
+            assert_eq!(rec.http_status, Some(200));
+            let meta = rec.decision_metadata.as_ref().unwrap();
+            assert!(meta["lfm2d_diagnostics"]["orchestrator_queue_wait_ms"].is_i64());
+        }
+        let last_wait = received[3]
+            .decision_metadata
+            .as_ref()
+            .unwrap()["lfm2d_diagnostics"]["orchestrator_queue_wait_ms"]
+            .as_i64()
+            .unwrap();
+        assert!(last_wait >= 50, "expected queued wait >= 50ms, got {last_wait}");
     }
 }

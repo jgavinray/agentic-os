@@ -98,7 +98,11 @@ non-blocking `tokio::spawn` shadow evaluation to the local `lfm2d` daemon
 (`LFM2.5-8B-A1B-Q4_K_M`, configured at `8192` adjudicator context on `hyper01`'s
 Tesla T4 with `--state-cache-budget-mib 4096 --chat-checkpoint-budget-mib 1024`)
 over the exact same redacted `state`, logging `provider='lfm2d'` alongside Jev
-without adding latency to foreground requests.
+without adding latency to foreground requests. Shadow calls enqueue into a
+single-worker FIFO channel (`LFM2D_SHADOW_QUEUE_CAPACITY`, default `512`) so
+multi-hop bursts are recorded in full without counting queue backlog wait
+against per-call `LFM2D_SHADOW_TIMEOUT_MS` (wait time is captured in
+`decision_metadata->'lfm2d_diagnostics'->>'orchestrator_queue_wait_ms'`).
 
 Compare paired judgments side by side in `agentstack_capture`:
 
@@ -350,8 +354,9 @@ Optional:
 | `TYPESAFE_PRE_ROUTE_SHADOW_ONLY` | `false` | Logs pre-route Jev judgments to `typesafe_judgments` without altering routing decisions. |
 | `TYPESAFE_REPO_ALLOWLIST` | unset | Optional comma-separated repo filter for TypeSafe calls (empty allows all repos). |
 | `LFM2D_SHADOW_URL` | unset (`http://127.0.0.1:8099` in `compose.lean.yaml`) | Base URL for async non-blocking `lfm2d` (`/v1/opinion`) shadow judgments alongside TypeSafe Jev. |
-| `LFM2D_SHADOW_TIMEOUT_MS` | `15000` | Request timeout in ms for background `lfm2d` shadow calls (minimum `500`). |
+| `LFM2D_SHADOW_TIMEOUT_MS` | `30000` | Per-call active execution timeout in ms for background `lfm2d` shadow calls (minimum `500`, excludes FIFO queue wait). |
 | `LFM2D_SHADOW_USE_CACHE` | `true` | Enables `lfm2d` state/described KV cache reuse across turns. |
+| `LFM2D_SHADOW_QUEUE_CAPACITY` | `512` | Bounded FIFO queue capacity for sequential background `lfm2d` shadow evaluations (minimum `16`). |
 | `CAPTURE_POSTGRES_DB` | `agentstack_capture` | Capture database dumped/restored by `scripts/backup.sh` and `scripts/restore.sh`. |
 | `INCLUDE_QDRANT` | `auto` | Controls Qdrant snapshots in `scripts/backup.sh` (`auto`, `true`, `false`). |
 
