@@ -1,3 +1,11 @@
+//! Per-call route and attempt telemetry for the model proxy.
+//!
+//! The module name and the `litellm_call_ledger` table are legacy: they date
+//! from when LiteLLM was the upstream proxy. LiteLLM is not in the serving
+//! path today — `handlers/` dispatches through the direct fleet router
+//! (`fleet/`) and records each attempt here. Do not read the name as a
+//! dependency on a LiteLLM process.
+
 use serde_json::{json, Value};
 use std::time::Instant;
 use uuid::Uuid;
