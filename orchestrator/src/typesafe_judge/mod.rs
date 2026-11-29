@@ -519,6 +519,48 @@ mod tests {
         });
         assert!(!should_invoke_pre_route(&hop1_reminder, false, &clean_signals));
 
+        // The wrapper gate also covers session-naming, composer-prediction,
+        // recap, and handoff payloads: none of them are user turns.
+        let hop1_recap = json!({
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "content": "fn main() {}"},
+                {"role": "user", "content": "<recap>User stepped away; returning.</recap>"}
+            ]
+        });
+        assert!(!should_invoke_pre_route(&hop1_recap, false, &clean_signals));
+
+        let hop1_title = json!({
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "content": "fn main() {}"},
+                {"role": "user", "content": "<title-request>Name this session.</title-request>"}
+            ]
+        });
+        assert!(!should_invoke_pre_route(&hop1_title, false, &clean_signals));
+
+        let hop1_prediction = json!({
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "content": "fn main() {}"},
+                {"role": "user", "content": "<composer-prediction>Predict the user's next message.</composer-prediction>"}
+            ]
+        });
+        assert!(!should_invoke_pre_route(&hop1_prediction, false, &clean_signals));
+
+        let hop1_handoff = json!({
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "content": "fn main() {}"},
+                {"role": "user", "content": "Context replaced. The handoff below is your own working memory."}
+            ]
+        });
+        assert!(!should_invoke_pre_route(&hop1_handoff, false, &clean_signals));
+
         // Any tool error in TrajectorySignals DOES trigger.
         let err_signals = TrajectorySignals {
             consecutive_tool_errors: 1,
