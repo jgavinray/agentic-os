@@ -55,7 +55,7 @@ async fn main() -> Result<(), anyhow::Error> {
         tracing::info!(
             model = %judge.model(),
             shadow_only = judge.pre_route_shadow_only(),
-            lfm2d_shadow_url = judge.lfm2d_shadow_url().unwrap_or("disabled"),
+            openjev_shadow_url = judge.openjev_shadow_url().unwrap_or("disabled"),
             "TypeSafe System One judge enabled"
         );
     } else {
