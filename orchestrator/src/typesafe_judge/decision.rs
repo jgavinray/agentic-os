@@ -57,6 +57,8 @@ pub struct PreRouteDecision {
     pub decision_taken: String,
     pub task_kind: Option<String>,
     pub task_kind_probability: Option<f64>,
+    pub reaction_type: Option<String>,
+    pub reaction_probability: Option<f64>,
     pub probabilities: Value,
 }
 
@@ -118,6 +120,15 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
         }
     }
 
+    let mut reaction_type = None;
+    let mut reaction_probability = None;
+    let mut reaction_probs = Value::Null;
+    if let Some((choice, _confidence, probs)) = choice_answer(resp, "reaction_type") {
+        reaction_type = Some(choice.to_string());
+        reaction_probability = Some(probs.get(choice).copied().unwrap_or(0.0));
+        reaction_probs = json!(probs);
+    }
+
     let p_high_risk = noul_prob(resp, "high_risk_domain");
     let p_dissatisfied = noul_prob(resp, "user_dissatisfied_or_correcting");
     let p_tools_failing = noul_prob(resp, "recent_tools_failing_or_unreliable");
@@ -145,6 +156,7 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
 
     let probabilities = json!({
         "task_kind": task_kind_probs,
+        "reaction_type": reaction_probs,
         "high_risk_domain": p_high_risk,
         "user_dissatisfied_or_correcting": p_dissatisfied,
         "recent_tools_failing_or_unreliable": p_tools_failing,
@@ -152,8 +164,9 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
     });
 
     let summary = format!(
-        "decision={decision_taken} task_kind={} high_risk={:.2} dissatisfied={:.2} tools_failing={:.2} stalled={:.2}",
+        "decision={decision_taken} task_kind={} reaction={} high_risk={:.2} dissatisfied={:.2} tools_failing={:.2} stalled={:.2}",
         task_kind.as_deref().unwrap_or("none"),
+        reaction_type.as_deref().unwrap_or("none"),
         p_high_risk.unwrap_or(0.0),
         p_dissatisfied.unwrap_or(0.0),
         p_tools_failing.unwrap_or(0.0),
@@ -173,6 +186,8 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
         decision_taken,
         task_kind,
         task_kind_probability,
+        reaction_type,
+        reaction_probability,
         probabilities,
     }
 }

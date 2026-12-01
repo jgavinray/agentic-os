@@ -433,13 +433,13 @@ fn strict_prefix_user_tail_keeps_system_and_tools_untouched() {
 }
 
 #[test]
-fn fleet_json_and_example_configure_three_live_tensorfold_models() {
+fn fleet_json_and_example_configure_four_live_tensorfold_models() {
     let live_raw = include_str!("../../../fleet.json");
     let example_raw = include_str!("../../../fleet.example.json");
     assert_eq!(live_raw, example_raw);
 
     let cfg = FleetConfig::from_json_str(live_raw).expect("fleet.json should parse");
-    assert_eq!(cfg.backends.len(), 3);
+    assert_eq!(cfg.backends.len(), 4);
     assert_eq!(cfg.default_prefix_mode, Some(PrefixMode::Strict));
     assert_eq!(cfg.risk_profiles.len(), 2);
 
@@ -455,6 +455,12 @@ fn fleet_json_and_example_configure_three_live_tensorfold_models() {
     assert_eq!(cfg.backends[2].id, "tensorfold-glm53");
     assert_eq!(cfg.backends[2].model, "GLM-5.3-EXL3");
     assert!(!cfg.backends[2].supports_anthropic_messages);
+
+    assert_eq!(cfg.backends[3].id, "tensorfold-qwen38-flash");
+    assert_eq!(cfg.backends[3].model, "Qwen3.8-Flash-Next");
+    assert_eq!(cfg.backends[3].family, Some(ModelFamily::Qwen38Flash));
+    assert_eq!(cfg.backends[3].roles, vec![FleetRole::Fast, FleetRole::Subagent]);
+    assert!(cfg.backends[3].supports_anthropic_messages);
 }
 
 #[test]

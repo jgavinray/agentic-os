@@ -1,5 +1,5 @@
 pub mod decision;
-pub mod lfm2d_shadow;
+pub mod openjev_shadow;
 pub mod questions;
 pub mod state_builder;
 pub mod store;
@@ -18,7 +18,7 @@ pub use decision::{
     decide_post_turn, decide_pre_route, JudgeEscalationSignals, PostTurnDecision,
     PreRouteDecision, SystemOneAnswer, SystemOneResponse, SystemOneUsage,
 };
-pub use lfm2d_shadow::{Lfm2dShadowClient, Lfm2dShadowConfig, ShadowEvalContext};
+pub use openjev_shadow::{OpenJevShadowClient, OpenJevShadowConfig, ShadowEvalContext};
 pub use questions::{
     post_turn_questions, pre_route_questions, questions_sha256, POST_TURN_QUESTIONS_VERSION,
     PRE_ROUTE_QUESTIONS_VERSION,
@@ -46,7 +46,7 @@ pub struct TypeSafeConfig {
     pub post_turn_enabled: bool,
     pub pre_route_shadow_only: bool,
     pub repo_allowlist: HashSet<String>,
-    pub lfm2d_shadow: Option<Lfm2dShadowConfig>,
+    pub openjev_shadow: Option<OpenJevShadowConfig>,
 }
 
 impl TypeSafeConfig {
@@ -66,7 +66,7 @@ impl TypeSafeConfig {
         let post_turn_enabled = startup_env::bool_env("TYPESAFE_POST_TURN_ENABLED", true);
         let pre_route_shadow_only = startup_env::bool_env("TYPESAFE_PRE_ROUTE_SHADOW_ONLY", false);
         let repo_allowlist = startup_env::comma_list_env("TYPESAFE_REPO_ALLOWLIST");
-        let lfm2d_shadow = Lfm2dShadowConfig::from_env();
+        let openjev_shadow = OpenJevShadowConfig::from_env();
         Some(Self {
             api_key,
             base_url,
@@ -77,7 +77,7 @@ impl TypeSafeConfig {
             post_turn_enabled,
             pre_route_shadow_only,
             repo_allowlist,
-            lfm2d_shadow,
+            openjev_shadow,
         })
     }
 }
@@ -119,7 +119,7 @@ pub struct TypeSafeJudge {
     pre_route_sha256: String,
     post_turn_questions: Value,
     post_turn_sha256: String,
-    lfm2d_shadow: Option<Lfm2dShadowClient>,
+    openjev_shadow: Option<OpenJevShadowClient>,
 }
 
 impl TypeSafeJudge {
@@ -132,10 +132,10 @@ impl TypeSafeJudge {
         let pre_sha = questions_sha256(&pre_q);
         let post_q = post_turn_questions();
         let post_sha = questions_sha256(&post_q);
-        let lfm2d_shadow = config
-            .lfm2d_shadow
+        let openjev_shadow = config
+            .openjev_shadow
             .clone()
-            .map(|cfg| Lfm2dShadowClient::new(cfg, http.clone()));
+            .map(|cfg| OpenJevShadowClient::new(cfg, http.clone()));
         Ok(Self {
             config,
             http,
@@ -143,7 +143,7 @@ impl TypeSafeJudge {
             pre_route_sha256: pre_sha,
             post_turn_questions: post_q,
             post_turn_sha256: post_sha,
-            lfm2d_shadow,
+            openjev_shadow,
         })
     }
 
@@ -151,8 +151,8 @@ impl TypeSafeJudge {
         &self.config.model
     }
 
-    pub fn lfm2d_shadow_url(&self) -> Option<&str> {
-        self.lfm2d_shadow.as_ref().map(Lfm2dShadowClient::base_url)
+    pub fn openjev_shadow_url(&self) -> Option<&str> {
+        self.openjev_shadow.as_ref().map(OpenJevShadowClient::base_url)
     }
 
     pub fn repo_allowed(&self, repo: &str) -> bool {
@@ -191,7 +191,7 @@ impl TypeSafeJudge {
             ctx.repo,
             ctx.task,
         );
-        if let (Some(shadow), Some(pool)) = (&self.lfm2d_shadow, capture_pool) {
+        if let (Some(shadow), Some(pool)) = (&self.openjev_shadow, capture_pool) {
             shadow.spawn_pre_route(
                 pool.clone(),
                 ShadowEvalContext {
@@ -245,6 +245,8 @@ impl TypeSafeJudge {
                         "shadow_only": self.config.pre_route_shadow_only,
                         "task_kind": decision.task_kind,
                         "task_kind_probability": decision.task_kind_probability,
+                        "reaction_type": decision.reaction_type,
+                        "reaction_probability": decision.reaction_probability,
                         "probabilities": decision.probabilities,
                         "signals": decision.signals,
                     })),
@@ -299,7 +301,7 @@ impl TypeSafeJudge {
             ctx.model,
             ctx.escalated,
         );
-        if let (Some(shadow), Some(pool)) = (&self.lfm2d_shadow, capture_pool) {
+        if let (Some(shadow), Some(pool)) = (&self.openjev_shadow, capture_pool) {
             shadow.spawn_post_turn(
                 pool.clone(),
                 ShadowEvalContext {
@@ -682,7 +684,7 @@ mod tests {
             post_turn_enabled: true,
             pre_route_shadow_only: false,
             repo_allowlist: HashSet::new(),
-            lfm2d_shadow: None,
+            openjev_shadow: None,
         })
         .unwrap();
 

@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub const PRE_ROUTE_QUESTIONS_VERSION: &str = "pre_route_v1";
+pub const PRE_ROUTE_QUESTIONS_VERSION: &str = "pre_route_v2";
 pub const POST_TURN_QUESTIONS_VERSION: &str = "post_turn_v3";
 
 pub const NOUL_YES_THRESHOLD: f64 = 0.70;
@@ -53,6 +53,17 @@ pub fn pre_route_questions() -> Value {
             "criteria": {
                 "true": "Multiple recent turns retry nearly identical commands, repeat the same diagnosis, or fail to converge toward completion",
                 "false": "Turns show steady forward progress on distinct steps, or `has_prior_turns` is false / too short to show a stall"
+            }
+        },
+        "reaction_type": {
+            "type": "choice",
+            "instructions": "Is `latest_user_message` a verdict on the assistant's prior turn, and if so which? If there is no prior assistant turn, answer neutral. When several apply, pick the strongest: policy_override, then factual_correction, then dissatisfaction, then acceptance.",
+            "criteria": {
+                "acceptance": "The message endorses, approves, or confirms the prior turn (agreement, a short positive acknowledgement, or an instruction to proceed with what was proposed)",
+                "factual_correction": "The message corrects a fact the assistant stated (a wrong detail, host, port, number, name, or claim)",
+                "policy_override": "The message overrides a standing decision or working rule and states what must happen instead",
+                "dissatisfaction": "The message expresses displeasure or frustration about the prior work or its state without supplying a correction or new rule",
+                "neutral": "A new task, question, or continuation that carries no verdict on the prior turn"
             }
         }
     })
