@@ -271,6 +271,11 @@ pub struct BackendConfig {
     /// estimates before the control plane has learned a rate from real traffic.
     #[serde(default)]
     pub prefill_tokens_per_sec: Option<f64>,
+    /// Maximum concurrent in-flight requests this backend can make progress on. Requests
+    /// routed past this limit queue behind each other at the engine, so the router treats
+    /// the backend as full (sticky affinity included). `None` means unlimited.
+    #[serde(default)]
+    pub max_in_flight: Option<usize>,
     #[serde(default)]
     pub supports_anthropic_messages: bool,
     #[serde(default = "default_true")]
@@ -281,6 +286,14 @@ impl BackendConfig {
     pub fn effective_family(&self) -> ModelFamily {
         self.family
             .unwrap_or_else(|| ModelFamily::infer_from_model_name(&self.model))
+    }
+
+    /// Whether the backend already has its full complement of in-flight requests.
+    pub fn at_capacity(&self, in_flight_count: usize) -> bool {
+        match self.max_in_flight {
+            Some(limit) => in_flight_count >= limit,
+            None => false,
+        }
     }
 
     pub fn matches_model_name(&self, requested: &str) -> bool {
