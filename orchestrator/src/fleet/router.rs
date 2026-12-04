@@ -202,6 +202,8 @@ impl FleetRouter {
         }
 
         // 2. Trajectory-sticky affinity (preserve warm KV cache unless escalation broke affinity).
+        // A backend at its in-flight limit would only queue the request behind the current
+        // ones, so fall through to role-based selection even though the KV cache stays warm.
         if !escalation.break_sticky_affinity {
             if let Some(trajectory_id) = req.trajectory_id {
                 if let Some(sticky_id) = self.get_sticky(trajectory_id) {
@@ -209,6 +211,8 @@ impl FleetRouter {
                         if self.is_healthy(&backend.id)
                             && backend_fits_prompt(backend, estimated_tokens)
                             && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
+                            && !backend
+                                .at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0))
                         {
                             return self.finalize_target(
                                 backend,
@@ -258,6 +262,7 @@ impl FleetRouter {
                     self.is_healthy(&backend.id)
                         && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
                         && backend_fits_prompt(backend, estimated_tokens)
+                        && !backend.at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0))
                 })
                 .collect();
             if candidates.is_empty() {
@@ -304,6 +309,9 @@ impl FleetRouter {
                                     && self.is_healthy(&backend.id)
                                     && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
                                     && backend_fits_prompt(backend, estimated_tokens)
+                                    && !backend.at_capacity(
+                                        in_flight.get(&backend.id).copied().unwrap_or(0),
+                                    )
                                     && (!require_non_prev
                                         || previous_sticky
                                             .as_ref()
@@ -333,6 +341,8 @@ impl FleetRouter {
                             backend.roles.contains(role)
                                 && self.is_healthy(&backend.id)
                                 && backend_fits_prompt(backend, estimated_tokens)
+                                && !backend
+                                    .at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0))
                         })
                         .collect();
                     if candidates.is_empty() {
@@ -366,7 +376,11 @@ impl FleetRouter {
                 enabled
                     .iter()
                     .copied()
-                    .filter(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
+                    .filter(|b| {
+                        self.is_healthy(&b.id)
+                            && backend_fits_prompt(b, estimated_tokens)
+                            && !b.at_capacity(in_flight.get(&b.id).copied().unwrap_or(0))
+                    })
                     .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
             })
             .or(first_role_candidate)

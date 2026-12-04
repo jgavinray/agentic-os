@@ -32,6 +32,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_output_tokens: None,
                 high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
+                max_in_flight: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -59,6 +60,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_output_tokens: None,
                 high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
+                max_in_flight: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -86,6 +88,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_output_tokens: None,
                 high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
+                max_in_flight: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -113,6 +116,7 @@ fn sample_soe_fleet() -> FleetConfig {
                 max_output_tokens: None,
                 high_context_effort_threshold_tokens: None,
                 prefill_tokens_per_sec: None,
+                max_in_flight: None,
                 supports_anthropic_messages: true,
                 enabled: true,
             },
@@ -459,7 +463,10 @@ fn fleet_json_and_example_configure_four_live_tensorfold_models() {
     assert_eq!(cfg.backends[3].id, "tensorfold-qwen38-flash");
     assert_eq!(cfg.backends[3].model, "Qwen3.8-Flash-Next");
     assert_eq!(cfg.backends[3].family, Some(ModelFamily::Qwen38Flash));
-    assert_eq!(cfg.backends[3].roles, vec![FleetRole::Fast, FleetRole::Subagent]);
+    assert_eq!(
+        cfg.backends[3].roles,
+        vec![FleetRole::Fast, FleetRole::Subagent]
+    );
     assert!(cfg.backends[3].supports_anthropic_messages);
 }
 
@@ -1014,4 +1021,94 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
         .unwrap()
         .unwrap();
     assert_eq!(heavy.backend.id, "tensorfold-glm53");
+}
+
+#[test]
+fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let spark = cfg
+        .backends
+        .iter()
+        .find(|b| b.id == "tensorfold-glm53")
+        .expect("live fleet declares the spark heavy engine");
+    assert_eq!(spark.max_in_flight, Some(1));
+    assert!(spark.at_capacity(1));
+    assert!(!spark.at_capacity(0));
+
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "deep architectural review"}]});
+    let heavy_signals = {
+        let mut s = TrajectorySignals::default();
+        s.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+            suggested_role: Some(FleetRole::Heavy),
+            ..Default::default()
+        });
+        s
+    };
+    let user_content = "deep architectural review";
+    // Idle: Debug with nothing escalated stays on the critic backend; escalate to Heavy and pin spark.
+    let tid = Uuid::new_v4();
+    let idle = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content,
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &heavy_signals,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(idle.backend.id, "tensorfold-glm53");
+
+    // One request in flight on spark: sticky affinity must NOT route into the queue.
+    let mut busy = std::collections::HashMap::new();
+    busy.insert("tensorfold-glm53".to_string(), 1);
+    let busy_target = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: Some(tid),
+                user_content,
+                intent: Some(RequestIntent::Debug),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &heavy_signals,
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &busy,
+        )
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        busy_target.backend.id, "tensorfold-glm53",
+        "reason was {}",
+        busy_target.selection_reason
+    );
+
+    // Idle again: capacity freed. The spill turn re-pinned sticky to the spillover backend
+    // (finalize_target updates affinity every turn), so recovery routes there — the point is
+    // that no turn ever queues behind the single-lane spark engine.
+    let recovered = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content,
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &heavy_signals,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_ne!(recovered.backend.id, "tensorfold-glm53");
 }
