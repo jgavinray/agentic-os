@@ -198,7 +198,7 @@ pub fn apply_model_adapter(
                 }
             }
         }
-        ModelFamily::Qwen38Flash => {
+        ModelFamily::Qwen38Flash | ModelFamily::Qwen4 => {
             if !is_anthropic_endpoint {
                 let budget = match effort {
                     ReasoningEffort::Off => None,

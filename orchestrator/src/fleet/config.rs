@@ -61,6 +61,7 @@ pub enum ModelFamily {
     #[serde(rename = "deepseek_v41_flash", alias = "deep_seek_v41_flash")]
     DeepSeekV41Flash,
     Qwen38Flash,
+    Qwen4,
     #[default]
     Generic,
 }
@@ -72,6 +73,7 @@ impl ModelFamily {
             Self::Glm53Flash => "glm53_flash",
             Self::DeepSeekV41Flash => "deepseek_v41_flash",
             Self::Qwen38Flash => "qwen38_flash",
+            Self::Qwen4 => "qwen4",
             Self::Generic => "generic",
         }
     }
@@ -90,6 +92,8 @@ impl ModelFamily {
             || (m.contains("deepseek") && m.contains("4.1"))
         {
             Self::DeepSeekV41Flash
+        } else if m.contains("qwen4") || m.contains("qwen-4") {
+            Self::Qwen4
         } else if m.contains("qwen3.8") || m.contains("qwen-3.8") || m.contains("qwen38") {
             Self::Qwen38Flash
         } else {
