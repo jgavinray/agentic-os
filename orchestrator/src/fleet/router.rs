@@ -18,6 +18,9 @@ const MAX_STICKY_ENTRIES: usize = 2048;
 struct StickyRoute {
     backend_id: String,
     last_used: Instant,
+    /// Estimated prompt tokens at the time this trajectory last used the
+    /// backend — the reusable-prefix floor for KV-affinity scoring.
+    last_prompt_tokens: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -285,10 +288,18 @@ impl FleetRouter {
             };
 
             let primary_id = &pool[0].id;
-            // `min_by_key` returns the first minimum, preserving config order on ties.
+            // KV-affinity selection: score by in-flight load minus the
+            // reusable-prefix estimate, so a backend holding this
+            // trajectory's warm prefix wins a tie or beats a modestly
+            // busier cold backend. `min_by_key` returns the first
+            // minimum, preserving config order on ties.
             let selected = *pool
                 .iter()
-                .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
+                .min_by_key(|b| {
+                    let load = in_flight.get(&b.id).copied().unwrap_or(0);
+                    let affinity = self.kv_affinity_bonus(req.trajectory_id, &b.id);
+                    load.saturating_sub(affinity.min(load.max(1)))
+                })
                 .expect("non-empty candidate pool");
             busy_spillover = &selected.id != primary_id;
             chosen = Some(selected);
@@ -453,7 +464,7 @@ impl FleetRouter {
         };
 
         if let Some(tid) = trajectory_id {
-            self.set_sticky(tid, &selected.id);
+            self.set_sticky(tid, &selected.id, estimated_tokens);
         }
 
         let prefix_mode = selected.effective_prefix_mode(self.global_prefix_mode);
@@ -488,17 +499,32 @@ impl FleetRouter {
     }
 
     pub fn pin_sticky(&self, trajectory_id: Uuid, backend_id: &str) {
-        self.set_sticky(trajectory_id, backend_id);
+        self.set_sticky(trajectory_id, backend_id, 0);
     }
 
     fn get_sticky(&self, trajectory_id: Uuid) -> Option<String> {
+        self.get_sticky_route(trajectory_id).map(|r| r.backend_id)
+    }
+
+    fn get_sticky_route(&self, trajectory_id: Uuid) -> Option<StickyRoute> {
         let mut sticky = self.sticky.write().ok()?;
         let entry = sticky.get_mut(&trajectory_id)?;
         entry.last_used = Instant::now();
-        Some(entry.backend_id.clone())
+        Some(entry.clone())
     }
 
-    fn set_sticky(&self, trajectory_id: Uuid, backend_id: &str) {
+    /// Reusable-prefix estimate for `backend_id`: the tokens already in its KV
+    /// cache from this trajectory's last request there. Zero when the backend
+    /// has not served this trajectory (no affinity to reward).
+    fn kv_affinity_bonus(&self, trajectory_id: Option<Uuid>, backend_id: &str) -> usize {
+        trajectory_id
+            .and_then(|tid| self.get_sticky_route(tid))
+            .filter(|r| r.backend_id == backend_id)
+            .map(|r| r.last_prompt_tokens)
+            .unwrap_or(0)
+    }
+
+    fn set_sticky(&self, trajectory_id: Uuid, backend_id: &str, prompt_tokens: usize) {
         let Ok(mut sticky) = self.sticky.write() else {
             return;
         };
@@ -517,6 +543,7 @@ impl FleetRouter {
             StickyRoute {
                 backend_id: backend_id.to_string(),
                 last_used: Instant::now(),
+                last_prompt_tokens: prompt_tokens,
             },
         );
     }
