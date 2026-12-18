@@ -15,14 +15,15 @@ use crate::fleet::TrajectorySignals;
 use crate::startup::env as startup_env;
 
 pub use decision::{
-    decide_post_turn, decide_pre_route, JudgeEscalationSignals, PostTurnDecision,
+    decide_post_turn, decide_pre_route, noul_prob, JudgeEscalationSignals, PostTurnDecision,
     PreRouteDecision, SystemOneAnswer, SystemOneResponse, SystemOneUsage,
 };
 pub use openjev_shadow::{OpenJevShadowClient, OpenJevShadowConfig, ShadowEvalContext};
 pub use questions::CHOICE_MIN_PROBABILITY;
+use questions::NOUL_YES_THRESHOLD;
 pub use questions::{
-    post_turn_questions, pre_route_questions, questions_sha256, POST_TURN_QUESTIONS_VERSION,
-    PRE_ROUTE_QUESTIONS_VERSION,
+    post_turn_questions, pre_route_questions, questions_sha256, tool_result_questions,
+    POST_TURN_QUESTIONS_VERSION, PRE_ROUTE_QUESTIONS_VERSION, TOOL_RESULT_QUESTIONS_VERSION,
 };
 pub use state_builder::{
     build_post_turn_state, build_pre_route_state, extract_reasoning_tail_from_sse,
@@ -95,6 +96,30 @@ pub struct PreRouteContext<'a> {
     pub is_anthropic: bool,
 }
 
+/// Background per-tool-result evaluation context. `tool_outputs` is the
+/// recent-window extraction; the newest entry is the result under judgment.
+pub struct ToolResultContext<'a> {
+    pub exchange_id: Uuid,
+    pub attempt_id: Option<Uuid>,
+    pub session_id: Option<&'a str>,
+    pub trajectory_id: Option<Uuid>,
+    pub repo: &'a str,
+    pub endpoint: &'a str,
+    pub user_content: &'a str,
+    pub assistant_content: &'a str,
+    pub tool_outputs: &'a [String],
+}
+
+/// Decision from the tool-result questions: does the newest result resolve
+/// the intent, is it actionable, does it suggest the path is wrong.
+#[derive(Clone, Debug, Default)]
+pub struct ToolResultDecision {
+    pub resolved_intent: Option<f64>,
+    pub actionable: Option<f64>,
+    pub suggests_wrong_path: Option<f64>,
+    pub decision_taken: String,
+}
+
 pub struct PostTurnContext<'a> {
     pub exchange_id: Uuid,
     pub attempt_id: Option<Uuid>,
@@ -120,6 +145,8 @@ pub struct TypeSafeJudge {
     pre_route_sha256: String,
     post_turn_questions: Value,
     post_turn_sha256: String,
+    tool_result_questions: Value,
+    tool_result_sha256: String,
     openjev_shadow: Option<OpenJevShadowClient>,
 }
 
@@ -133,6 +160,8 @@ impl TypeSafeJudge {
         let pre_sha = questions_sha256(&pre_q);
         let post_q = post_turn_questions();
         let post_sha = questions_sha256(&post_q);
+        let tool_q = tool_result_questions();
+        let tool_sha = questions_sha256(&tool_q);
         let openjev_shadow = config
             .openjev_shadow
             .clone()
@@ -144,6 +173,8 @@ impl TypeSafeJudge {
             pre_route_sha256: pre_sha,
             post_turn_questions: post_q,
             post_turn_sha256: post_sha,
+            tool_result_questions: tool_q,
+            tool_result_sha256: tool_sha,
             openjev_shadow,
         })
     }
@@ -398,6 +429,121 @@ impl TypeSafeJudge {
         }
     }
 
+    /// Background tool-result judgment. Runs only when the turn's history
+    /// carries fresh tool outputs; persists a `tool_result` phase record
+    /// whose decision feeds trajectory signals on the next request.
+    pub async fn evaluate_tool_result(
+        &self,
+        capture_pool: Option<&Pool>,
+        ctx: ToolResultContext<'_>,
+    ) -> Result<ToolResultDecision, anyhow::Error> {
+        if ctx.tool_outputs.is_empty() {
+            return Ok(ToolResultDecision::default());
+        }
+        let state = build_post_turn_state(
+            ctx.user_content,
+            ctx.assistant_content,
+            "",
+            ctx.tool_outputs,
+            None,
+            "unknown",
+            "unknown",
+            false,
+        );
+        let request_payload = json!({
+            "model": self.config.model,
+            "state": state,
+            "questions": self.tool_result_questions,
+        });
+        let call = self
+            .call_systemone(
+                &request_payload,
+                Duration::from_millis(self.config.post_turn_timeout_ms),
+            )
+            .await;
+        match call {
+            Ok((status, latency_ms, raw_resp, parsed)) => {
+                let p_resolved = noul_prob(&parsed, "result_resolved_intent");
+                let p_actionable = noul_prob(&parsed, "result_actionable");
+                let p_wrong = noul_prob(&parsed, "result_suggests_wrong_path");
+                let resolved = p_resolved.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
+                let wrong = p_wrong.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
+                let decision_taken = if wrong {
+                    "tool_result_suggests_wrong_path"
+                } else if resolved {
+                    "tool_result_resolved"
+                } else {
+                    "tool_result_unresolved"
+                }
+                .to_string();
+                let decision = ToolResultDecision {
+                    resolved_intent: p_resolved,
+                    actionable: p_actionable,
+                    suggests_wrong_path: p_wrong,
+                    decision_taken: decision_taken.clone(),
+                };
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "tool_result".to_string(),
+                    provider: "typesafe".to_string(),
+                    exchange_id: Some(ctx.exchange_id),
+                    attempt_id: ctx.attempt_id,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: Some(ctx.repo.to_string()),
+                    endpoint: ctx.endpoint.to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: Some(parsed.model.clone()),
+                    questions_version: TOOL_RESULT_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: self.tool_result_sha256.clone(),
+                    request_payload,
+                    response_payload: Some(raw_resp),
+                    http_status: Some(status),
+                    latency_ms,
+                    input_tokens: parsed.usage.as_ref().map(|u| u.input_tokens),
+                    output_tokens: parsed.usage.as_ref().map(|u| u.output_tokens),
+                    decision_taken,
+                    decision_metadata: Some(json!({
+                        "result_resolved_intent": decision.resolved_intent,
+                        "result_actionable": decision.actionable,
+                        "result_suggests_wrong_path": decision.suggests_wrong_path,
+                    })),
+                    error_message: None,
+                };
+                insert_best_effort(capture_pool, record).await;
+                Ok(decision)
+            }
+            Err(err) => {
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "tool_result".to_string(),
+                    provider: "typesafe".to_string(),
+                    exchange_id: Some(ctx.exchange_id),
+                    attempt_id: ctx.attempt_id,
+                    trajectory_id: ctx.trajectory_id,
+                    session_id: ctx.session_id.map(str::to_string),
+                    repo: Some(ctx.repo.to_string()),
+                    endpoint: ctx.endpoint.to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: None,
+                    questions_version: TOOL_RESULT_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: self.tool_result_sha256.clone(),
+                    request_payload,
+                    response_payload: err.response_payload,
+                    http_status: err.http_status,
+                    latency_ms: err.latency_ms,
+                    input_tokens: None,
+                    output_tokens: None,
+                    decision_taken: "fallback_on_error".to_string(),
+                    decision_metadata: None,
+                    error_message: Some(err.message.clone()),
+                };
+                insert_best_effort(capture_pool, record).await;
+                Err(anyhow::anyhow!(err.message))
+            }
+        }
+    }
+
     async fn call_systemone(
         &self,
         request_payload: &Value,
@@ -579,6 +725,29 @@ mod tests {
         }
         let hop6 = json!({"messages": msgs});
         assert!(should_invoke_pre_route(&hop6, false, &clean_signals));
+    }
+
+    #[test]
+    fn tool_result_decision_maps_probabilities() {
+        let resp: SystemOneResponse = serde_json::from_value(json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "result_resolved_intent": {"type": "noul", "noul": 0.25},
+                "result_actionable": {"type": "noul", "noul": 0.60},
+                "result_suggests_wrong_path": {"type": "noul", "noul": 0.85}
+            },
+            "usage": {"input_tokens": 180, "output_tokens": 9}
+        }))
+        .unwrap();
+        let p_resolved = noul_prob(&resp, "result_resolved_intent");
+        let p_wrong = noul_prob(&resp, "result_suggests_wrong_path");
+        assert_eq!(p_resolved, Some(0.25));
+        assert_eq!(p_wrong, Some(0.85));
+        // Threshold semantics shared with the pre-route truth table.
+        let resolved = p_resolved.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
+        let wrong = p_wrong.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
+        assert!(!resolved);
+        assert!(wrong);
     }
 
     #[test]

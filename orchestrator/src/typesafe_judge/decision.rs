@@ -81,7 +81,7 @@ pub struct PostTurnDecision {
     pub decision_taken: String,
 }
 
-fn noul_prob(resp: &SystemOneResponse, key: &str) -> Option<f64> {
+pub fn noul_prob(resp: &SystemOneResponse, key: &str) -> Option<f64> {
     match resp.answers.get(key) {
         Some(SystemOneAnswer::Noul { noul }) => Some(*noul),
         _ => None,

@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 
 pub const PRE_ROUTE_QUESTIONS_VERSION: &str = "pre_route_v2";
 pub const POST_TURN_QUESTIONS_VERSION: &str = "post_turn_v3";
+pub const TOOL_RESULT_QUESTIONS_VERSION: &str = "tool_result_v1";
 
 pub const NOUL_YES_THRESHOLD: f64 = 0.70;
 pub const NOUL_NO_THRESHOLD: f64 = 0.30;
@@ -121,6 +122,40 @@ pub fn post_turn_questions() -> Value {
                 "accomplished": "The specific question was answered or the requested change/fix was completed and substantiated",
                 "partial": "Useful forward progress was made toward the request, or only part of the requested work is complete",
                 "not_accomplished": "The request remains unresolved, off-track, stalled, errored, or only unrelated side work was performed"
+            }
+        }
+    })
+}
+
+/// Tool-result arrival questions: evaluated in the background after a turn
+/// whose history contains fresh tool results, judging whether the result
+/// content resolved the intent behind the assistant action that invoked it.
+/// The persisted signal feeds the next pre-route check, closing the gap where
+/// tool results were only observed passively on the next request.
+pub fn tool_result_questions() -> Value {
+    json!({
+        "result_resolved_intent": {
+            "type": "noul",
+            "instructions": "Did the newest tool result in `tool_outputs` provide the information or effect the assistant's last action was seeking, given `latest_user_message`?",
+            "criteria": {
+                "true": "The tool result directly answers the question, applies the requested effect, or returns the data the assistant's action was after",
+                "false": "The tool result errored, returned empty or contradictory data, or is unrelated to what the assistant's action needed"
+            }
+        },
+        "result_actionable": {
+            "type": "noul",
+            "instructions": "Does the newest tool result contain content the assistant can act on in its next step (a location, value, diff, error detail, or confirmation)?",
+            "criteria": {
+                "true": "The output names concrete files, values, errors, or effects the next step can build on",
+                "false": "The output is truncated noise, an uninformative success, or a failure with no diagnostic content"
+            }
+        },
+        "result_suggests_wrong_path": {
+            "type": "noul",
+            "instructions": "Given `latest_user_message`, does the newest tool result indicate the assistant is investigating the wrong approach (repeated misses, contradictions with earlier outputs, or evidence the premise is wrong)?",
+            "criteria": {
+                "true": "The result contradicts the assistant's apparent hypothesis or shows the current approach cannot reach the request's goal",
+                "false": "The result is consistent with the approach or at least does not contradict it"
             }
         }
     })
