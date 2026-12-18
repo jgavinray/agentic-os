@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::fleet::FleetRole;
-use crate::typesafe_judge::questions::{CHOICE_MIN_PROBABILITY, NOUL_YES_THRESHOLD};
+use crate::typesafe_judge::questions::{
+    CASCADE_DRAFT_ON_LOW_MARGIN, CHOICE_MIN_PROBABILITY, NOUL_YES_THRESHOLD,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SystemOneUsage {
@@ -40,7 +42,7 @@ pub struct SystemOneResponse {
     pub usage: Option<SystemOneUsage>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JudgeEscalationSignals {
     pub suggested_role: Option<FleetRole>,
     pub high_risk_domain: bool,
@@ -48,6 +50,10 @@ pub struct JudgeEscalationSignals {
     pub tools_failing: bool,
     pub assistant_stalled: bool,
     pub unverified_completion_claim: bool,
+    /// Calibrated probability of the chosen task_kind. Below
+    /// CHOICE_MIN_PROBABILITY the routing decision is low-margin and the
+    /// trajectory is drafted on the cheaper tier with verification flagged.
+    pub task_kind_probability: Option<f64>,
     pub summary: Option<String>,
 }
 
@@ -109,7 +115,10 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
         let top_prob = probs.get(choice).copied().unwrap_or(0.0);
         task_kind_probability = Some(top_prob);
         task_kind_probs = json!(probs);
-        if top_prob >= CHOICE_MIN_PROBABILITY {
+        // Above the margin gate the role is trusted outright. Below it the
+        // best-guess role still flows out (cascade draft tier) together with
+        // the probability, so the router can draft cheap and verify hard.
+        if top_prob >= CHOICE_MIN_PROBABILITY || CASCADE_DRAFT_ON_LOW_MARGIN {
             suggested_role = match choice {
                 "quick_question" => Some(FleetRole::Fast),
                 "code_implementation" => Some(FleetRole::Coder),
@@ -139,6 +148,7 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
     let tools_failing = p_tools_failing.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
     let assistant_stalled = p_stalled.is_some_and(|p| p >= NOUL_YES_THRESHOLD);
 
+    let low_margin = task_kind_probability.is_some_and(|p| p < CHOICE_MIN_PROBABILITY);
     let decision_taken = if assistant_stalled {
         "escalate_stalled"
     } else if user_dissatisfied && tools_failing {
@@ -147,6 +157,8 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
         "high_risk_floor"
     } else if user_dissatisfied {
         "bump_effort_dissatisfied"
+    } else if low_margin && suggested_role.is_some() {
+        "cascade_draft_low_margin"
     } else if suggested_role.is_some() {
         "route_task_kind"
     } else {
@@ -181,6 +193,7 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
             tools_failing,
             assistant_stalled,
             unverified_completion_claim: false,
+            task_kind_probability,
             summary: Some(summary),
         },
         decision_taken,

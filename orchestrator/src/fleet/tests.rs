@@ -1074,6 +1074,7 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
         tools_failing: true,
         assistant_stalled: false,
         unverified_completion_claim: false,
+        task_kind_probability: None,
         summary: Some("user_dissatisfied+tools_failing".to_string()),
     });
 
@@ -1111,6 +1112,7 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
         suggested_role: Some(FleetRole::Agent),
         user_dissatisfied: true,
         tools_failing: true,
+        task_kind_probability: None,
         ..Default::default()
     });
     let heavy = router
@@ -1149,6 +1151,7 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
         let mut s = TrajectorySignals::default();
         s.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
             suggested_role: Some(FleetRole::Heavy),
+            task_kind_probability: None,
             ..Default::default()
         });
         s

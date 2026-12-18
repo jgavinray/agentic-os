@@ -19,6 +19,7 @@ pub use decision::{
     PreRouteDecision, SystemOneAnswer, SystemOneResponse, SystemOneUsage,
 };
 pub use openjev_shadow::{OpenJevShadowClient, OpenJevShadowConfig, ShadowEvalContext};
+pub use questions::CHOICE_MIN_PROBABILITY;
 pub use questions::{
     post_turn_questions, pre_route_questions, questions_sha256, POST_TURN_QUESTIONS_VERSION,
     PRE_ROUTE_QUESTIONS_VERSION,
@@ -578,6 +579,95 @@ mod tests {
         }
         let hop6 = json!({"messages": msgs});
         assert!(should_invoke_pre_route(&hop6, false, &clean_signals));
+    }
+
+    #[test]
+    fn cascade_draft_low_margin_emits_role_and_probability() {
+        // task_kind confidence 0.42 is below CHOICE_MIN_PROBABILITY (0.55):
+        // the cascade still emits the best-guess role plus the probability,
+        // and marks the decision cascade_draft_low_margin.
+        let resp: SystemOneResponse = serde_json::from_value(json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "task_kind": {
+                    "type": "choice",
+                    "choice": "code_implementation",
+                    "confidence": 0.42,
+                    "probabilities": {
+                        "quick_question": 0.20,
+                        "code_implementation": 0.42,
+                        "debugging_root_cause": 0.38,
+                        "architecture_planning": 0.0,
+                        "code_review_critic": 0.0
+                    }
+                },
+                "high_risk_domain": {"type": "noul", "noul": 0.05},
+                "user_dissatisfied_or_correcting": {"type": "noul", "noul": 0.10},
+                "recent_tools_failing_or_unreliable": {"type": "noul", "noul": 0.08},
+                "assistant_stalled": {"type": "noul", "noul": 0.05}
+            },
+            "usage": {"input_tokens": 220, "output_tokens": 12}
+        }))
+        .unwrap();
+
+        let dec = decide_pre_route(&resp);
+        assert_eq!(dec.signals.suggested_role, Some(FleetRole::Coder));
+        assert_eq!(dec.signals.task_kind_probability, Some(0.42));
+        assert_eq!(dec.decision_taken, "cascade_draft_low_margin");
+    }
+
+    use crate::fleet::{evaluate_escalation, ReasoningEffort};
+    #[test]
+    fn cascade_skips_effort_bump_when_other_signals_escalate() {
+        // Low-margin classification WITH high_risk_domain: the risk floor owns
+        // the decision; the cascade must not double-bump effort on top.
+        let mut signals = TrajectorySignals::default();
+        signals.merge_judge_signals(JudgeEscalationSignals {
+            suggested_role: Some(FleetRole::Coder),
+            high_risk_domain: true,
+            user_dissatisfied: false,
+            tools_failing: false,
+            assistant_stalled: false,
+            unverified_completion_claim: false,
+            task_kind_probability: Some(0.40),
+            summary: None,
+        });
+        let dec = evaluate_escalation(
+            FleetRole::Coder,
+            ReasoningEffort::Medium,
+            &signals,
+            &[],
+        );
+        assert!(dec.escalated);
+        assert!(dec.reason.contains("typesafe_high_risk_domain"));
+        assert!(!dec.reason.contains("cascade_draft_low_margin"));
+        assert_eq!(dec.effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn cascade_bumps_effort_on_clean_low_margin() {
+        // Low-margin classification with no other signals: one effort bump,
+        // trajectory stays on the cheap draft tier.
+        let mut signals = TrajectorySignals::default();
+        signals.merge_judge_signals(JudgeEscalationSignals {
+            suggested_role: Some(FleetRole::Coder),
+            high_risk_domain: false,
+            user_dissatisfied: false,
+            tools_failing: false,
+            assistant_stalled: false,
+            unverified_completion_claim: false,
+            task_kind_probability: Some(0.40),
+            summary: None,
+        });
+        let dec = evaluate_escalation(
+            FleetRole::Coder,
+            ReasoningEffort::Low,
+            &signals,
+            &[],
+        );
+        assert_eq!(dec.role, FleetRole::Coder);
+        assert_eq!(dec.effort, ReasoningEffort::Medium);
+        assert!(dec.reason.contains("cascade_draft_low_margin"));
     }
 
     #[test]
