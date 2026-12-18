@@ -25,6 +25,7 @@ fn context_cache_put_replaces_prior_versions_for_prefix() {
             context: "a".to_string(),
             memories: vec![],
             cached_at: Instant::now(),
+            cached_at_wall: chrono::Utc::now(),
             stats: ContextPackStats::default(),
         },
     );
@@ -34,6 +35,7 @@ fn context_cache_put_replaces_prior_versions_for_prefix() {
             context: "new".to_string(),
             memories: vec![],
             cached_at: Instant::now(),
+            cached_at_wall: chrono::Utc::now(),
             stats: ContextPackStats::default(),
         },
     );
@@ -51,6 +53,7 @@ fn context_cache_returns_latest_entry_by_prefix() {
             context: "old".to_string(),
             memories: vec![],
             cached_at: Instant::now() - Duration::from_secs(5),
+            cached_at_wall: chrono::Utc::now(),
             stats: ContextPackStats::default(),
         },
     );
@@ -60,6 +63,7 @@ fn context_cache_returns_latest_entry_by_prefix() {
             context: "new".to_string(),
             memories: vec![],
             cached_at: Instant::now(),
+            cached_at_wall: chrono::Utc::now(),
             stats: ContextPackStats::default(),
         },
     );

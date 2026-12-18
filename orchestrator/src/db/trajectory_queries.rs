@@ -108,6 +108,37 @@ pub async fn latest_trajectory_event_for_session(
     result
 }
 
+/// Wall-clock time of the newest event on a trajectory: the mutation cutoff
+/// for context-pack cache freshness. Best-effort; None means no events and
+/// therefore no cutoff.
+pub async fn latest_trajectory_mutation_at(
+    pool: &Pool,
+    trajectory_id: Uuid,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, anyhow::Error> {
+    let started = std::time::Instant::now();
+    let result = async {
+        let conn = pool.get().await?;
+        let row = conn
+            .query_opt(
+                "SELECT max(created_at) AS latest FROM agent_events WHERE trajectory_id = $1",
+                &[&trajectory_id],
+            )
+            .await?;
+        Ok(row.and_then(|r| {
+            r.try_get::<_, Option<chrono::DateTime<chrono::Utc>>>(0)
+                .ok()
+                .flatten()
+        }))
+    }
+    .await;
+    crate::telemetry::record_db_query(
+        "latest_trajectory_mutation_at",
+        started.elapsed(),
+        result.is_ok(),
+    );
+    result
+}
+
 pub async fn idle_trajectory_ids(
     pool: &Pool,
     idle_timeout_sec: u64,

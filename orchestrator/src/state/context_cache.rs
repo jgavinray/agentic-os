@@ -39,6 +39,8 @@ pub struct CachedContext {
     pub context: String,
     pub memories: Vec<EventMemory>,
     pub cached_at: Instant,
+    /// Wall-clock cache time, comparable against DB event timestamps.
+    pub cached_at_wall: chrono::DateTime<chrono::Utc>,
     pub stats: ContextPackStats,
 }
 
@@ -76,6 +78,23 @@ impl ContextCache {
             .filter(|(key, _)| key.starts_with(prefix))
             .max_by_key(|(_, entry)| entry.cached_at)
             .map(|(_, entry)| entry.clone())
+    }
+
+    /// Freshness gate: the newest entry under `prefix` is only valid when it
+    /// was cached AFTER the trajectory's latest mutation. A TTL that ignores
+    /// trajectory activity pins stale guidance on an active trajectory
+    /// (observed gap 7); entries that predate the newest mutation must be
+    /// rebuilt, not served.
+    pub fn latest_by_prefix_fresh(
+        &self,
+        prefix: &str,
+        mutated_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<CachedContext> {
+        let entry = self.latest_by_prefix(prefix)?;
+        match mutated_after {
+            Some(mutated) => (entry.cached_at_wall > mutated).then_some(entry),
+            None => Some(entry),
+        }
     }
 
     pub fn put(&self, key: String, value: CachedContext) -> usize {
@@ -122,4 +141,35 @@ pub struct CacheStats {
 
 pub fn context_cache_key(repo: &str, task: &str, event_count: i64) -> String {
     format!("{repo}:{task}:{event_count}")
+}
+
+    #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_entry_beats_cutoff() {
+    let cache = ContextCache::new(60_000);
+    let now = chrono::Utc::now();
+    let entry = CachedContext {
+        context: String::new(),
+        memories: vec![],
+        cached_at: Instant::now(),
+        cached_at_wall: now,
+        stats: ContextPackStats::default(),
+    };
+    cache.put("repo:task:trajectory=t1".to_string(), entry);
+    // Cached after the mutation: fresh.
+    let after = now - chrono::Duration::seconds(10);
+    assert!(cache
+        .latest_by_prefix_fresh("repo:task:", Some(after))
+        .is_some());
+    // Cached before the mutation: stale, must rebuild.
+    let before = now + chrono::Duration::seconds(10);
+    assert!(cache
+        .latest_by_prefix_fresh("repo:task:", Some(before))
+        .is_none());
+        // No cutoff known: serve.
+        assert!(cache.latest_by_prefix_fresh("repo:task:", None).is_some());
+    }
 }

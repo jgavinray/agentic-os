@@ -178,6 +178,7 @@ pub(crate) async fn build_cached_context(
         context,
         memories,
         cached_at: std::time::Instant::now(),
+        cached_at_wall: chrono::Utc::now(),
         stats,
     })
 }
