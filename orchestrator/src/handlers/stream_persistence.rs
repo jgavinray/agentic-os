@@ -117,7 +117,76 @@ pub(crate) async fn persist_stream_completion(completion: StreamCompletionPersis
     if completion.loop_anomaly.is_none() {
         spawn_typesafe_post_turn_evaluation(&completion, &raw, &assistant_content);
         spawn_tool_result_evaluation(&completion, &assistant_content);
+        spawn_scope_drift_persistence(&completion, &assistant_content);
     }
+}
+
+/// Mid-stream scope-drift detection, finalized once the stream closes: flags
+/// content that references file paths absent from the entire request history.
+/// Detection only — the drift signal feeds the next pre-route, never aborts.
+fn spawn_scope_drift_persistence(
+    completion: &StreamCompletionPersistence,
+    assistant_content: &str,
+) {
+    let is_anthropic = matches!(
+        completion.response_format,
+        StreamResponseFormat::AnthropicMessages
+    );
+    let Some(payload) = completion.capture.parsed_request_body.as_ref() else {
+        return;
+    };
+    let mut watchdog = crate::scope_drift::ScopeDriftWatchdog::from_payload(payload, is_anthropic);
+    if watchdog.ingest_content(assistant_content).is_none() {
+        return;
+    }
+    let Some(drift) = watchdog.drift() else {
+        return;
+    };
+    let Some(session_id) = completion.session_id.clone() else {
+        return;
+    };
+    let state = completion.state.clone();
+    let repo = completion.repo.clone();
+    let task = completion.task.clone();
+    let trajectory = completion.trajectory;
+    let drifted = drift.drifted_paths;
+    tokio::spawn(async move {
+        let trajectory_id = trajectory.map(|t| t.trajectory_id);
+        let req = AppendEventRequest {
+            session_id,
+            repo,
+            actor: Some("orchestrator".to_string()),
+            event_type: "scope_drift_detected".to_string(),
+            summary: format!(
+                "response referenced {} path(s) absent from request history: {}",
+                drifted.len(),
+                drifted.join(", ")
+            ),
+            evidence: None,
+            metadata: Some(serde_json::json!({
+                "drifted_paths": drifted,
+                "chars_observed": drift.chars_observed,
+            })),
+            correlation_id: trajectory_id,
+            parent_event_id: None,
+            trajectory_id,
+            attempt_index: trajectory.map(|t| t.attempt_index),
+            event_role: None,
+            task: Some(task),
+            error_type: None,
+            error_description: None,
+        };
+        if let Err(e) = db::append_event_from_request(
+            &state.pool,
+            state.embedder.as_deref(),
+            state.qdrant_url.as_deref(),
+            &req,
+        )
+        .await
+        {
+            tracing::warn!("failed to persist scope_drift_detected event: {e}");
+        }
+    });
 }
 
 /// Background per-tool-result judgment: runs whenever the finalized turn's

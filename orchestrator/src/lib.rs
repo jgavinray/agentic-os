@@ -40,6 +40,7 @@ pub mod request_policy;
 pub mod request_policy_responses;
 pub mod routes;
 pub mod sampling;
+pub mod scope_drift;
 pub mod sentiment;
 pub mod sse;
 pub mod startup;
