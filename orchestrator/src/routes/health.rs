@@ -18,6 +18,23 @@ pub async fn health_live() -> axum::Json<Value> {
     axum::Json(serde_json::json!({"status": "ok"}))
 }
 
+/// Fleet signal freshness: is each decision lane actually receiving data?
+/// `/health/ready` says whether services answer; this says whether the
+/// lanes behind them have gone quiet (the 12-day shadow gap class).
+#[tracing::instrument(name = "handler.health_signals", skip(state))]
+pub async fn health_signals(State(state): State<Arc<AppState>>) -> axum::Json<Value> {
+    let signals = crate::health_signals::snapshot(state.capture_pool.as_ref()).await;
+    let any_stale = signals
+        .iter()
+        .any(|s| s.get("status").and_then(|v| v.as_str()) != Some("fresh"));
+    let overall = if any_stale { "degraded" } else { "ok" };
+    axum::Json(serde_json::json!({
+        "status": overall,
+        "signals": signals,
+        "checked_at": chrono::Utc::now().to_rfc3339(),
+    }))
+}
+
 #[tracing::instrument(name = "handler.health_ready", skip(state))]
 pub async fn health_ready(
     State(state): State<Arc<AppState>>,
