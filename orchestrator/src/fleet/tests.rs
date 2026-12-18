@@ -535,12 +535,12 @@ fn fleet_json_and_example_configure_four_live_tensorfold_models() {
     assert_eq!(cfg.backends[2].model, "GLM-5.3-EXL3");
     assert!(!cfg.backends[2].supports_anthropic_messages);
 
-    assert_eq!(cfg.backends[3].id, "tensorfold-qwen38-flash");
-    assert_eq!(cfg.backends[3].model, "Qwen3.8-Flash-Next");
-    assert_eq!(cfg.backends[3].family, Some(ModelFamily::Qwen38Flash));
+    assert_eq!(cfg.backends[3].id, "tensorfold-qwen4-35b");
+    assert_eq!(cfg.backends[3].model, "Qwen4-35B-FP8");
+    assert_eq!(cfg.backends[3].family, Some(ModelFamily::Qwen4));
     assert_eq!(
         cfg.backends[3].roles,
-        vec![FleetRole::Fast, FleetRole::Subagent]
+        vec![FleetRole::Coder, FleetRole::Fast, FleetRole::Agent]
     );
     assert!(cfg.backends[3].supports_anthropic_messages);
 }
@@ -603,8 +603,10 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
         })
         .unwrap()
         .unwrap();
+    // Heavy fallback for Anthropic: glm53 is OpenAI-only, so the Heavy role
+    // falls through to Agent (glm205) — Anthropic-capable.
     assert!(anthropic_heavy.backend.supports_anthropic_messages);
-    assert_eq!(anthropic_heavy.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(anthropic_heavy.backend.id, "tensorfold-glm205");
 
     // `auto` coding/implement prompt routes to primary worker (GLM-5.3-Flash).
     let auto_coder = router
@@ -642,8 +644,9 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(auto_critic.backend.id, "tensorfold-dsv41-halo1");
-    assert_eq!(auto_critic.backend.model, "dsv41");
+    // Post-rebalance fleet: Debug intent maps to Agent role, whose first
+    // config-order candidate is tensorfold-glm205 (dsv41 is critic-only now).
+    assert_eq!(auto_critic.backend.id, "tensorfold-glm205");
     assert_eq!(auto_critic.role, FleetRole::Agent);
 
     // Explicit critic alias (`deepseek-v41-flash`) resolves to tensorfold-dsv41-halo1 on both endpoints.
@@ -749,7 +752,8 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     assert_eq!(idle_target.backend.id, "tensorfold-glm205");
     assert_eq!(idle_target.selection_reason, "fleet_role:coder");
 
-    // 2. Busy: when tensorfold-glm205 has an in-flight request, coding busy-spills to tensorfold-dsv41-halo1.
+    // 2. Busy: when tensorfold-glm205 has an in-flight request, coding busy-spills
+    //    to the other coder backend (qwen4-35b; dsv41 is critic-only post-rebalance).
     let mut busy_glm = std::collections::HashMap::new();
     busy_glm.insert("tensorfold-glm205".to_string(), 1);
     let spilled_tid = Uuid::new_v4();
@@ -771,7 +775,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(busy_target.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(busy_target.backend.id, "tensorfold-qwen4-35b");
     assert!(
         busy_target.selection_reason.contains("busy_spillover"),
         "reason was {}",
@@ -780,7 +784,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
 
     // 3. Both equally busy: tie-breaks back to config priority (tensorfold-glm205).
     let mut both_busy = busy_glm.clone();
-    both_busy.insert("tensorfold-dsv41-halo1".to_string(), 1);
+    both_busy.insert("tensorfold-qwen4-35b".to_string(), 1);
     let tied_target = router
         .resolve_with_load(
             &RouteRequest {
@@ -802,7 +806,8 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     assert_eq!(tied_target.backend.id, "tensorfold-glm205");
     assert_eq!(tied_target.selection_reason, "fleet_role:coder");
 
-    // 4. Debug/critic prompt always picks tensorfold-dsv41-halo1 even when tensorfold-glm205 is idle.
+    // 4. Debug prompt maps to Agent role: tensorfold-glm205 is first Agent candidate
+    //    even when idle (dsv41 is critic-only post-rebalance).
     let critic_target = router
         .resolve_with_load(
             &RouteRequest {
@@ -821,11 +826,12 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(critic_target.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(critic_target.backend.id, "tensorfold-glm205");
     assert_eq!(critic_target.role, FleetRole::Agent);
 
-    // 5. Escalation off dsv41: if a busy-spilled coding session on dsv41 hits 3 failures,
-    //    it escalates to tensorfold-glm53 (Heavy) rather than staying stuck on dsv41.
+    // 5. Escalation off the spilled backend: 3 validation failures break sticky affinity
+    //    and escalate Coder -> Agent tier, landing on a DIFFERENT backend (glm205)
+    //    than the one the failing session was pinned to (qwen4-35b).
     let three_failures = TrajectorySignals {
         consecutive_validation_failures: 3,
         policy_denials: 0,
@@ -850,7 +856,8 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(escalated.backend.id, "tensorfold-glm53");
+    assert_eq!(escalated.backend.id, "tensorfold-glm205");
+    assert_eq!(escalated.role, FleetRole::Agent);
     assert!(escalated.escalation.break_sticky_affinity);
 }
 
@@ -919,10 +926,32 @@ fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(unescalated.backend.id, "tensorfold-dsv41-halo1");
-    assert_eq!(unescalated.effort, ReasoningEffort::Medium);
+    // Post-rebalance, Debug intent routes Agent to glm205, which declares no
+    // high-context threshold, so the request keeps its High effort there.
+    assert_eq!(unescalated.backend.id, "tensorfold-glm205");
+    assert_eq!(unescalated.effort, ReasoningEffort::High);
 
-    // Risk profile escalation preserves `High` effort.
+    // The 150k throttle still fires on the backend that declares it
+    // (dsv41, critic-only now) when explicitly requested.
+    let throttled = router
+        .resolve(&RouteRequest {
+            requested_model: Some("dsv41"),
+            explicit_backend_id: None,
+            trajectory_id: None,
+            user_content: "debug memory bug",
+            intent: Some(RequestIntent::Debug),
+            recommended_route: None,
+            base_effort: ReasoningEffort::High,
+            signals: &TrajectorySignals::default(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(throttled.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(throttled.effort, ReasoningEffort::Medium);
+
+    // Risk profile escalation preserves `High` effort even at high context.
     let risk_escalated = router
         .resolve(&RouteRequest {
             requested_model: Some("auto"),
@@ -996,7 +1025,8 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     assert_eq!(anth_esc.backend.id, "tensorfold-glm205");
     assert!(anth_esc.escalation.break_sticky_affinity);
 
-    // 3. Repeated tool calls (>=3) break sticky affinity off dsv41 to Heavy (OpenAI).
+    // 3. Repeated tool calls (>=3) break sticky affinity off dsv41: Implement intent
+    //    (Coder) escalates one tier to Agent (glm205), off the pinned backend.
     let tid_tc = Uuid::new_v4();
     router.pin_sticky(tid_tc, "tensorfold-dsv41-halo1");
     let tc_sig = TrajectorySignals {
@@ -1019,7 +1049,8 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(tc_esc.backend.id, "tensorfold-glm53");
+    assert_eq!(tc_esc.backend.id, "tensorfold-glm205");
+    assert_eq!(tc_esc.role, FleetRole::Agent);
     assert_eq!(tc_esc.effort, ReasoningEffort::High);
     assert!(tc_esc.escalation.break_sticky_affinity);
 }
@@ -1033,7 +1064,8 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
     router.pin_sticky(tid, "tensorfold-glm205");
 
     // 1. Implementation task pinned on glm205 with dissatisfied user + failing tools
-    //    escalates off glm205 to critic/agent tier (dsv41) with High effort.
+    //    escalates Coder -> Agent tier off the pinned backend (qwen4-35b is the
+    //    remaining Agent candidate once glm205 is excluded as prev-sticky).
     let mut signals = TrajectorySignals::default();
     signals.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
         suggested_role: Some(FleetRole::Coder),
@@ -1061,7 +1093,8 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(escalated.backend.id, "tensorfold-dsv41-halo1");
+    assert_eq!(escalated.backend.id, "tensorfold-qwen4-35b");
+    assert_eq!(escalated.role, FleetRole::Agent);
     assert_eq!(escalated.effort, ReasoningEffort::High);
     assert!(escalated.escalation.break_sticky_affinity);
     assert!(escalated
