@@ -28,6 +28,11 @@ pub struct TrajectorySignals {
     /// Optional structured judgment signals from TypeSafe Jev (`/v1/systemone`).
     #[serde(default)]
     pub judge_signals: Option<crate::typesafe_judge::JudgeEscalationSignals>,
+    /// The most recent turn was itself escalated and still ended stalled or
+    /// errored: the escalation tier did not resolve the failure, so the next
+    /// escalation goes one tier higher instead of repeating.
+    #[serde(default)]
+    pub failed_escalation: bool,
     /// Optional most recent failure signature for logging/metadata.
     pub last_failure_signature: Option<String>,
 }
@@ -128,6 +133,18 @@ pub fn evaluate_escalation(
         }
     }
 
+    // Closed-loop escalation: when the previous escalation tier itself
+    // produced a stalled/errored turn, repeating the same tier is wasted
+    // compute — push one tier above the role the other signals would pick.
+    if signals.failed_escalation {
+        let next = role.escalate().escalate();
+        if next != role {
+            role = next;
+        }
+        break_sticky_affinity = true;
+        escalated = true;
+        reasons.push("failed_escalation_tier_jump");
+    }
     if signals.consecutive_validation_failures >= 3 {
         let next_role = role.escalate();
         if next_role != role {
