@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::*;
@@ -207,6 +208,80 @@ fn adapter_configures_qwen38_flash_thinking_budget() {
     assert_eq!(req["model"], "Qwen/Qwen3.8-Flash-Next");
     assert_eq!(req["chat_template_kwargs"]["enable_thinking"], true);
     assert_eq!(req["thinking_token_budget"], 2048);
+}
+
+#[test]
+fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
+    // Two Agent-role backends, the first configured is also the one with more
+    // in-flight load. Bare load balancing would pick the second; but the
+    // first holds this trajectory's warm prefix from its previous turn, and
+    // the reusable-prefix bonus must outweigh one busy slot.
+    let fleet = sample_soe_fleet();
+    let mut warm = fleet.backends[1].clone();
+    warm.id = "glm53-flash-warm".to_string();
+    let mut cold = fleet.backends[1].clone();
+    cold.id = "glm53-flash-cold".to_string();
+    let cfg = FleetConfig {
+        backends: vec![warm.clone(), cold.clone()],
+        default_prefix_mode: Some(PrefixMode::Strict),
+        risk_profiles: vec![],
+    };
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    let payload = json!({"messages": [{"role": "user", "content": "continue the refactor"}]});
+
+    // Previous turn ran on the warm backend; a real dispatch records its
+    // prompt estimate via finalize_target -> set_sticky.
+    router.pin_sticky(tid, "glm53-flash-warm");
+
+    let mut in_flight = HashMap::new();
+    in_flight.insert("glm53-flash-warm".to_string(), 1);
+    in_flight.insert("glm53-flash-cold".to_string(), 0);
+
+    let target = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: Some(tid),
+                user_content: "continue the refactor",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &in_flight,
+        )
+        .unwrap()
+        .unwrap();
+
+    // Warm backend wins despite being busier: its cached prefix means the
+    // marginal cost is lower than a cold prefill on an idle backend.
+    assert_eq!(target.backend.id, "glm53-flash-warm");
+
+    // Control: same load, no prior pin on either backend -> the idle one wins.
+    let fresh_tid = Uuid::new_v4();
+    let cold_target = router
+        .resolve_with_load(
+            &RouteRequest {
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: Some(fresh_tid),
+                user_content: "continue the refactor",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &in_flight,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(cold_target.backend.id, "glm53-flash-cold");
 }
 
 #[test]
