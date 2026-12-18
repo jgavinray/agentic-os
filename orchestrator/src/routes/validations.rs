@@ -7,6 +7,7 @@ use crate::auth::check_auth;
 use crate::db;
 use crate::event_capture::spawn_feature_extraction;
 use crate::state::AppState;
+use crate::state::api_types::AppendEventRequest;
 
 #[tracing::instrument(name = "handler.validations", skip(state, headers, req), fields(repo = %req.repo, task = %req.task))]
 pub async fn validations(
@@ -146,6 +147,74 @@ pub async fn validations(
             &ctx.session_id,
             ctx.trajectory.map(|trajectory| trajectory.trajectory_id),
         );
+
+        // Validation-credibility gate: a passing validation whose output never
+        // references a file this trajectory edited is not evidence for the edit.
+        // Deterministic content check; a None means unknown (no edits recorded
+        // or no content) and never flags.
+        if let Some(trajectory) = ctx.trajectory {
+            let passing = req
+                .success
+                .unwrap_or(req.exit_code.is_some_and(|code| code == 0));
+            if passing {
+                let content = req.content.clone().unwrap_or_default();
+                let pool = state.capture_pool.clone();
+                let state = state.clone();
+                let session_id = ctx.session_id.clone();
+                let repo = req.repo.clone();
+                let task = req.task.clone();
+                let trajectory_id = trajectory.trajectory_id;
+                let attempt_index = trajectory.attempt_index;
+                tokio::spawn(async move {
+                    let Some(pool) = pool else { return };
+                    let Ok(targets) =
+                        crate::tool_mediation::edit_targets::all_targets(&pool, trajectory_id)
+                            .await
+                    else {
+                        return;
+                    };
+                    let Some(false) = crate::tool_mediation::edit_targets::validation_covers_edits(&content, &targets)
+                    else {
+                        return;
+                    };
+                    let req = AppendEventRequest {
+                        session_id,
+                        repo,
+                        actor: Some("orchestrator".to_string()),
+                        event_type: "validation_credibility".to_string(),
+                        summary: format!(
+                            "passing validation output does not reference any of the {} edited file(s)",
+                            targets.len()
+                        ),
+                        evidence: None,
+                        metadata: Some(serde_json::json!({
+                            "covers_edits": false,
+                            "edit_targets": targets,
+                        })),
+                        correlation_id: Some(trajectory_id),
+                        parent_event_id: None,
+                        trajectory_id: Some(trajectory_id),
+                        attempt_index: Some(attempt_index),
+                        event_role: None,
+                        task: Some(task),
+                        error_type: None,
+                        error_description: None,
+                    };
+                    if let Err(e) = db::append_event_from_request(
+                        &state.pool,
+                        state.embedder.as_deref(),
+                        state.qdrant_url.as_deref(),
+                        &req,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "failed to persist validation_credibility event: {e}"
+                        );
+                    }
+                });
+            }
+        }
     }
 
     axum::Json(crate::execution_feedback::ValidationReportResponse {
