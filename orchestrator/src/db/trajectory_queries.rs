@@ -240,6 +240,8 @@ pub(crate) fn parse_trajectory_signals(
     let mut loop_streak_open = true;
     let mut unverified_claim_open = true;
     let mut unverified_completion_claim = false;
+    let mut failed_escalation_open = true;
+    let mut signals_failed_escalation = false;
     let mut last_failure_signature: Option<String> = None;
 
     for (event_type, metadata) in events {
@@ -274,6 +276,22 @@ pub(crate) fn parse_trajectory_signals(
         }
 
         if event_type == "typesafe_post_turn_judgment" {
+            if failed_escalation_open {
+                let was_escalated = metadata
+                    .get("escalated")
+                    .or_else(|| metadata.pointer("/payload/escalated"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let outcome = metadata
+                    .get("turn_outcome")
+                    .or_else(|| metadata.pointer("/payload/turn_outcome"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if was_escalated && matches!(outcome, "stalled" | "errored") {
+                    signals_failed_escalation = true;
+                }
+                failed_escalation_open = false;
+            }
             if unverified_claim_open {
                 let flagged = metadata
                     .get("flag_unverified_completion")
@@ -348,6 +366,7 @@ pub(crate) fn parse_trajectory_signals(
         repeated_tool_calls: 0,
         consecutive_tool_errors: 0,
         judge_signals,
+        failed_escalation: signals_failed_escalation,
         last_failure_signature,
     }
 }
@@ -356,6 +375,53 @@ pub(crate) fn parse_trajectory_signals(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn parses_failed_escalation_from_escalated_stalled_post_turn() {
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "escalated": true,
+                    "turn_outcome": "stalled",
+                    "flag_unverified_completion": false,
+                }),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert!(signals.failed_escalation);
+    }
+
+    #[test]
+    fn no_failed_escalation_when_turn_was_not_escalated() {
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "escalated": false,
+                    "turn_outcome": "stalled",
+                    "flag_unverified_completion": false,
+                }),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert!(!signals.failed_escalation);
+    }
+
+    #[test]
+    fn no_failed_escalation_when_escalated_turn_progressed() {
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "escalated": true,
+                    "turn_outcome": "progressed",
+                    "flag_unverified_completion": false,
+                }),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert!(!signals.failed_escalation);
+    }
 
     #[test]
     fn parses_nested_payload_validation_failures_and_stops_at_pass() {

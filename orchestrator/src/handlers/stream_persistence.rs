@@ -328,6 +328,7 @@ fn spawn_typesafe_post_turn_evaluation(
                         "verification_passed": decision.verification_passed,
                         "unverified_completion_claim": decision.unverified_completion_claim,
                         "flag_unverified_completion": true,
+                        "escalated": escalated,
                     })),
                     correlation_id: trajectory_id.or(correlation_id),
                     parent_event_id: request_event_id,
