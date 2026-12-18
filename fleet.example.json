@@ -14,7 +14,7 @@
         "zai-org/GLM-5.3-Flash"
       ],
       "family": "glm53_flash",
-      "roles": ["fast", "subagent", "coder"],
+      "roles": ["coder", "fast", "agent"],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://192.168.0.43:8020/metrics",
       "max_model_len": 524288,
@@ -40,7 +40,7 @@
         "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       ],
       "family": "deepseek_v41_flash",
-      "roles": ["coder", "agent", "critic"],
+      "roles": ["critic"],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://100.99.40.19:18080/metrics",
       "max_model_len": 399342,
@@ -81,22 +81,22 @@
       "enabled": true
     },
     {
-      "id": "tensorfold-inkling2-mini",
+      "id": "tensorfold-qwen4-35b",
       "kind": "tensorfold",
       "base_url": "http://192.168.0.180:8888/v1",
       "api_key": "local",
-      "model": "Inkling-2-Mini",
+      "model": "Qwen4-35B-FP8",
       "aliases": [
-        "inkling",
-        "inkling2",
-        "inkling2-mini",
-        "Inkling-2-Mini"
+        "qwen4",
+        "qwen4-35b",
+        "Qwen4-35B-FP8",
+        "local-qwen4/Qwen4-35B-FP8"
       ],
-      "family": "qwen38_flash",
-      "roles": ["fast", "subagent"],
+      "family": "qwen4",
+      "roles": ["coder", "fast", "agent"],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://192.168.0.180:8888/metrics",
-      "max_model_len": 262144,
+      "max_model_len": 524288,
       "max_prompt_len_fraction": 0.75,
       "default_temperature": 0.7,
       "min_temperature": 0.6,
