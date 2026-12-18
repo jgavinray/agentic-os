@@ -18,6 +18,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router, anyhow::Error> {
         .route("/health", get(handlers::health))
         .route("/health/live", get(handlers::health_live))
         .route("/health/ready", get(handlers::health_ready))
+        .route("/health/signals", get(crate::routes::health::health_signals))
         .route("/v1/models", get(handlers::list_models))
         .route("/v1/chat/completions", post(handlers::chat_completions))
         .route("/v1/messages", post(handlers::messages))
