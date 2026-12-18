@@ -44,6 +44,7 @@ pub(crate) fn cached_context_for_request(
     task_config: &TaskContextConfig,
     classification: Option<&crate::request_classification::RequestClassification>,
     policy_override: Option<&crate::orchestration_policy::OrchestrationPolicy>,
+    mutated_after: Option<chrono::DateTime<chrono::Utc>>,
 ) -> CachedContext {
     let policy_cache_key = policy_override.map(policy_context_cache_key);
     let cache_task = context_cache_task(
@@ -68,7 +69,10 @@ pub(crate) fn cached_context_for_request(
         cache_prefix.clone(),
     );
 
-    if let Some(cached) = state.cache.latest_by_prefix(&cache_prefix) {
+    if let Some(cached) = state
+        .cache
+        .latest_by_prefix_fresh(&cache_prefix, mutated_after)
+    {
         let mut cached = cached;
         cached.stats.cache_hit = true;
         cached.stats.build_ms = 0;
@@ -90,6 +94,7 @@ pub(crate) fn cached_context_for_request(
         context,
         memories: vec![],
         cached_at: std::time::Instant::now(),
+        cached_at_wall: chrono::Utc::now(),
         stats,
     }
 }
