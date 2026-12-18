@@ -22,6 +22,7 @@ pub mod fleet;
 pub mod handlers;
 pub mod harness_feedback;
 pub mod health_signals;
+pub mod history_compaction;
 pub mod hybrid;
 pub mod litellm;
 pub mod live_status;

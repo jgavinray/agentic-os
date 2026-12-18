@@ -421,6 +421,23 @@ pub async fn chat_completions(
     {
         state.fleet.pin_sticky(tid, &target.backend.id);
     }
+    // Clamp old tool results before context packing so evidence and
+    // intervention metadata reflect pre-compaction state (archive-fork wiring).
+    if state.history_compaction_enabled {
+        let outcome = crate::history_compaction::compact_openai_history(
+            &mut req,
+            state.history_keep_recent_turns,
+            state.history_clamp_bytes,
+        );
+        if outcome.blocks_clamped > 0 {
+            tracing::info!(
+                endpoint = "chat/completions",
+                blocks_clamped = outcome.blocks_clamped,
+                bytes_saved = outcome.bytes_saved,
+                "history compaction applied"
+            );
+        }
+    }
     let (context_pack_id, context_pack_hash) = if strict_prefix {
         (None, None)
     } else {

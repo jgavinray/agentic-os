@@ -103,6 +103,12 @@ pub struct AppState {
     pub prefix_cache_canary_namespace_allowlist: HashSet<String>,
     /// Enables deterministic tool menu shaping and tool-call authorization.
     pub tool_mediation_enabled: bool,
+    /// Enables head+tail clamping of old tool results in message histories.
+    pub history_compaction_enabled: bool,
+    /// Assistant turns kept intact at the tail of the history.
+    pub history_keep_recent_turns: usize,
+    /// Tool results larger than this many bytes get head+tail clamped.
+    pub history_clamp_bytes: usize,
     /// Enables classification-driven model routing (recommended_route → model).
     pub classification_routing_enabled: bool,
     /// Model used for RecommendedRoute::SmallLocalModel when routing is on.
