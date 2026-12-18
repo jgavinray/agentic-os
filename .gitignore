@@ -55,4 +55,6 @@ tmp/
 tmp.*
 *.tmp
 *.bak
+*.bak-*
+backups/
 *.cache
