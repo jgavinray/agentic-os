@@ -8,6 +8,11 @@ pub const NOUL_YES_THRESHOLD: f64 = 0.70;
 pub const NOUL_NO_THRESHOLD: f64 = 0.30;
 pub const CHOICE_MIN_PROBABILITY: f64 = 0.55;
 
+/// Cascade draft mode: below-margin task_kind still emits its best-guess role
+/// so the request drafts on the cheaper tier (Fast/Coder) and gets verified
+/// post-turn instead of paying the heavier tier up front.
+pub const CASCADE_DRAFT_ON_LOW_MARGIN: bool = true;
+
 /// Atomic pre-route questions evaluated in parallel by TypeSafe Jev over a
 /// compact, redacted sliding window of the current conversation state.
 pub fn pre_route_questions() -> Value {

@@ -5,7 +5,7 @@ use crate::fleet::config::{FleetRole, ReasoningEffort, RiskProfile};
 /// Deterministic verification, loop-detection, and policy-violation signals
 /// collected for the active trajectory from Postgres (`agent_events`) and the
 /// incoming message history.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrajectorySignals {
     /// Trailing consecutive failed validation/test/compile/lint events since
     /// the last passing validation.
@@ -55,6 +55,9 @@ impl TrajectorySignals {
                 assistant_stalled: existing.assistant_stalled || incoming.assistant_stalled,
                 unverified_completion_claim: existing.unverified_completion_claim
                     || incoming.unverified_completion_claim,
+                task_kind_probability: incoming
+                    .task_kind_probability
+                    .or(existing.task_kind_probability),
                 summary: incoming.summary.or(existing.summary),
             },
             None => incoming,
@@ -211,6 +214,22 @@ pub fn evaluate_escalation(
     }
 
     if let Some(judge) = signals.judge_signals.as_ref() {
+        // Cascade draft: a low-margin classification routed to a cheaper draft
+        // tier keeps its effort one notch above the baseline so the draft is
+        // checked harder without paying for the heavier role up front.
+        if let (Some(p), false) = (
+            judge.task_kind_probability,
+            judge.high_risk_domain
+                || judge.assistant_stalled
+                || judge.user_dissatisfied
+                || judge.tools_failing,
+        ) {
+            if p < crate::typesafe_judge::CHOICE_MIN_PROBABILITY {
+                effort = effort.bump();
+                escalated = true;
+                reasons.push("cascade_draft_low_margin");
+            }
+        }
         if judge.high_risk_domain {
             if FleetRole::Agent.tier_rank() > role.tier_rank() {
                 role = FleetRole::Agent;
