@@ -36,6 +36,9 @@ pub struct StartupConfig {
     pub prefix_cache_canary_enabled: bool,
     pub prefix_cache_canary_namespace_allowlist: HashSet<String>,
     pub summarizer_enabled: bool,
+    pub history_compaction_enabled: bool,
+    pub history_keep_recent_turns: usize,
+    pub history_clamp_bytes: usize,
     pub operational_constraints_token_budget: usize,
     pub background_work_concurrency: usize,
     pub litellm_request_timeout_secs: u64,
@@ -131,6 +134,9 @@ pub fn load_startup_config() -> Result<StartupConfig, anyhow::Error> {
             "PREFIX_CACHE_CANARY_NAMESPACE_ALLOWLIST",
         ),
         summarizer_enabled: startup_env::bool_env("SUMMARIZER_ENABLED", summarizer_default_enabled),
+        history_compaction_enabled: startup_env::bool_env("HISTORY_COMPACTION_ENABLED", false),
+        history_keep_recent_turns: startup_env::parsed_env("HISTORY_KEEP_RECENT_TURNS", 3),
+        history_clamp_bytes: startup_env::parsed_env("HISTORY_CLAMP_BYTES", 1500),
         operational_constraints_token_budget:
             feature_extraction::operational_constraints_token_budget_from_env(),
         background_work_concurrency: startup_env::parsed_env_min(
