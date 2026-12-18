@@ -116,7 +116,113 @@ pub(crate) async fn persist_stream_completion(completion: StreamCompletionPersis
 
     if completion.loop_anomaly.is_none() {
         spawn_typesafe_post_turn_evaluation(&completion, &raw, &assistant_content);
+        spawn_tool_result_evaluation(&completion, &assistant_content);
     }
+}
+
+/// Background per-tool-result judgment: runs whenever the finalized turn's
+/// history carries tool outputs, judging the newest result and persisting a
+/// trajectory signal when it contradicts the assistant's approach.
+fn spawn_tool_result_evaluation(
+    completion: &StreamCompletionPersistence,
+    assistant_content: &str,
+) {
+    let Some(judge) = completion.state.typesafe_judge.clone() else {
+        return;
+    };
+    if !judge.post_turn_enabled(&completion.repo) {
+        return;
+    }
+    let is_anthropic = matches!(
+        completion.response_format,
+        StreamResponseFormat::AnthropicMessages
+    );
+    let tool_outputs = crate::typesafe_judge::extract_recent_tool_outputs(
+        completion.capture.parsed_request_body.as_ref(),
+        is_anthropic,
+    );
+    if tool_outputs.is_empty() {
+        return;
+    }
+    let endpoint = if is_anthropic {
+        "messages".to_string()
+    } else {
+        "chat/completions".to_string()
+    };
+    let state = completion.state.clone();
+    let exchange_id = completion.capture.exchange_id;
+    let attempt_id = completion.capture.attempt_id;
+    let session_id = completion.session_id.clone();
+    let trajectory = completion.trajectory;
+    let repo = completion.repo.clone();
+    let user_content = completion.user_content.clone();
+    let assistant_content = assistant_content.to_string();
+    let tool_outputs = std::sync::Arc::new(tool_outputs);
+
+    tokio::spawn(async move {
+        let trajectory_id = trajectory.map(|t| t.trajectory_id);
+        let Ok(decision) = judge
+            .evaluate_tool_result(
+                state.capture_pool.as_ref(),
+                crate::typesafe_judge::ToolResultContext {
+                    exchange_id,
+                    attempt_id,
+                    session_id: session_id.as_deref(),
+                    trajectory_id,
+                    repo: &repo,
+                    endpoint: &endpoint,
+                    user_content: &user_content,
+                    assistant_content: &assistant_content,
+                    tool_outputs: &tool_outputs,
+                },
+            )
+            .await
+        else {
+            return;
+        };
+        if decision.decision_taken == "tool_result_suggests_wrong_path" {
+            if let Some(sid) = session_id {
+                let req = AppendEventRequest {
+                    session_id: sid,
+                    repo: repo.clone(),
+                    actor: Some("orchestrator".to_string()),
+                    event_type: "typesafe_tool_result_judgment".to_string(),
+                    summary: format!(
+                        "tool result contradicts the assistant's approach (p_wrong={:.2}, resolved={:.2})",
+                        decision.suggests_wrong_path.unwrap_or(0.0),
+                        decision.resolved_intent.unwrap_or(0.0),
+                    ),
+                    evidence: None,
+                    metadata: Some(serde_json::json!({
+                        "result_suggests_wrong_path": decision.suggests_wrong_path,
+                        "result_resolved_intent": decision.resolved_intent,
+                        "result_actionable": decision.actionable,
+                    })),
+                    correlation_id: trajectory_id,
+                    parent_event_id: None,
+                    trajectory_id,
+                    attempt_index: trajectory.map(|t| t.attempt_index),
+                    event_role: None,
+                    task: None,
+                    error_type: None,
+                    error_description: None,
+                };
+                if let Err(e) = db::append_event_from_request(
+                    &state.pool,
+                    state.embedder.as_deref(),
+                    state.qdrant_url.as_deref(),
+                    &req,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        repo,
+                        "failed to persist typesafe_tool_result_judgment event: {e}"
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn spawn_typesafe_post_turn_evaluation(
