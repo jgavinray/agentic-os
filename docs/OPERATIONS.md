@@ -97,21 +97,26 @@ This capture database is evidence for harness development, not context memory.
 The context compiler does not read from it. Derive bounded features from capture
 rows later when building classifiers or debugging Claude Code compatibility.
 
-### Parallel System One Judge Capture (`jev-1.14.0` vs `lfm2d`)
+### Parallel System One Judge Capture (`jev-1.14.0` vs `openjev`)
 
 When `TYPESAFE_API_KEY` is set, TypeSafe Jev (`jev-1.14.0`, `provider='typesafe'`)
 drives primary `pre_route` routing/escalation and `post_turn` flywheel labeling.
-When `LFM2D_SHADOW_URL` is also set (default `http://127.0.0.1:8099` in
+When `OPENJEV_SHADOW_URL` is also set (default `http://127.0.0.1:3000` in
 `compose.lean.yaml`), every `pre_route` and `post_turn` call enqueues a
-non-blocking FIFO shadow evaluation to the local `lfm2d` daemon
-(`LFM2.5-8B-A1B-Q4_K_M`, configured at `8192` adjudicator context on `hyper01`'s
-Tesla T4 with `--state-cache-budget-mib 4096 --chat-checkpoint-budget-mib 1024`)
-over the exact same redacted `state`, logging `provider='lfm2d'` alongside Jev
-without adding latency to foreground requests. Shadow calls enqueue into a
-single-worker FIFO channel (`LFM2D_SHADOW_QUEUE_CAPACITY`, default `512`) so
-multi-hop bursts are recorded in full without counting queue backlog wait
-against per-call `LFM2D_SHADOW_TIMEOUT_MS` (wait time is captured in
-`decision_metadata->'lfm2d_diagnostics'->>'orchestrator_queue_wait_ms'`).
+non-blocking FIFO shadow evaluation to a local openjev-server (Jev-compatible
+`POST /v1/systemone`) over the exact same redacted `state`, logging
+`provider='openjev'` alongside Jev without adding latency to foreground
+requests. Shadow calls enqueue into a single-worker FIFO channel so multi-hop
+bursts are recorded in full without counting queue backlog wait against
+per-call `OPENJEV_SHADOW_TIMEOUT_MS` (default `30000`); queue backlog wait is
+captured in `decision_metadata->>'orchestrator_queue_wait_ms'`. The shadow
+sends the exact same redacted `state` and question set as the primary, so
+paired judgments are directly comparable.
+
+Pre-route shadow metadata carries `task_kind`, `task_kind_probability`,
+`probabilities`, and `signals`; post-turn shadow metadata carries
+`turn_outcome`, `verification_passed`, `scope_creep`,
+`request_accomplished`, and related flags.
 
 Compare paired judgments side by side in `agentstack_capture`:
 
@@ -126,71 +131,70 @@ SELECT
     ts.latency_ms AS ts_ms,
     ts.decision_taken AS ts_decision,
     ts.decision_metadata->>'task_kind' AS ts_task_kind,
-    lfm.model_resolved AS lfm_model,
-    lfm.http_status AS lfm_status,
-    lfm.latency_ms AS lfm_ms,
-    lfm.decision_taken AS lfm_decision,
-    lfm.decision_metadata->>'task_kind' AS lfm_task_kind,
-    lfm.decision_metadata->'lfm2d_diagnostics'->'field_metrics'->'task_kind'->>'sequence_mass' AS lfm_seq_mass,
-    lfm.decision_metadata->'lfm2d_diagnostics'->'field_metrics'->'task_kind'->>'margin' AS lfm_margin,
-    lfm.decision_metadata->'lfm2d_diagnostics'->'described'->0->>'value' AS lfm_gist
+    ojv.model_resolved AS ojv_model,
+    ojv.http_status AS ojv_status,
+    ojv.latency_ms AS ojv_ms,
+    ojv.decision_taken AS ojv_decision,
+    ojv.decision_metadata->>'task_kind' AS ojv_task_kind,
+    ojv.decision_metadata->>'orchestrator_queue_wait_ms' AS ojv_queue_wait_ms,
+    ojv.decision_metadata->>'turn_outcome' AS ojv_turn_outcome,
+    ojv.decision_metadata->>'request_accomplished' AS ojv_accomplished
 FROM typesafe_judgments ts
-JOIN typesafe_judgments lfm
-  ON lfm.exchange_id = ts.exchange_id
- AND lfm.phase = ts.phase
+JOIN typesafe_judgments ojv
+  ON ojv.exchange_id = ts.exchange_id
+ AND ojv.phase = ts.phase
 WHERE ts.provider = 'typesafe'
-  AND lfm.provider = 'lfm2d'
+  AND ojv.provider = 'openjev'
 ORDER BY ts.created_at DESC
 LIMIT 25;
 ```
 
+### Fleet Signal Freshness (`/health/signals`)
+
+The orchestrator can be fully "ready" while its decision lanes sit dark.
+`GET /health/signals` compares the newest-row age in `agentstack_capture`
+against per-lane budgets: `lane_traffic` (1h), `judge_typesafe` (24h), and
+`judge_openjev_shadow` (24h). The registry is shaped so adding a lane is one
+row, not a branch. This closes the outage-visibility gap where a shadow lane
+could be dark for days without any alert (observed 2026-12-05..17).
+
+### History Compaction
+
+When `HISTORY_COMPACTION_ENABLED=true` (default in `compose.lean.yaml`), old
+tool results in message histories are clamped head+tail before forwarding:
+the most recent `HISTORY_KEEP_RECENT_TURNS` (default `3`) assistant turns stay
+intact, and tool results larger than `HISTORY_CLAMP_BYTES` (default `1500`)
+are truncated to a head+tail excerpt with a compaction marker. This keeps
+long-running agent sessions within backend context limits without dropping
+turn structure.
+
 #### Adding Questions and Extending the Decision Engine
 
 Both providers feed into the exact same deterministic truth table, so new
-routing or post-turn signals only require updating four files under
+routing or post-turn signals only require updating three files under
 `orchestrator/src/typesafe_judge/`:
 
 1. **`orchestrator/src/typesafe_judge/state_builder.rs`**: Sliding-window state
    builders (`build_pre_route_state`, `build_post_turn_state`) and secret
    redaction (`redact_secrets`). Any new state field added here is sent
-   identically to both Jev and `lfm2d`.
-2. **`orchestrator/src/typesafe_judge/questions.rs`**: TypeSafe Jev question
-   definitions (`pre_route_questions()`, `post_turn_questions()`), version tags
+   identically to both Jev and OpenJev.
+2. **`orchestrator/src/typesafe_judge/questions.rs`**: Question definitions
+   (`pre_route_questions()`, `post_turn_questions()`), version tags
    (`PRE_ROUTE_QUESTIONS_VERSION`, `POST_TURN_QUESTIONS_VERSION`), and shared
    calibration thresholds (`NOUL_YES_THRESHOLD`, `CHOICE_MIN_PROBABILITY`).
-3. **`orchestrator/src/typesafe_judge/lfm2d_shadow.rs`**: Mirror the TypeSafe
-   change in `LFM2D_PRE_ROUTE_SPEC_JSON` or `LFM2D_POST_TURN_SPEC_JSON`:
-   - Add `"<field>": { "type": "string", "description": "...", "enum": [...] }`
-     (use `["yes", "no"]` for TypeSafe `noul` questions, or an explicit
-     snake_case enum list matching TypeSafe for `choice` questions).
-   - Add `"<field>"` to `required` in exact property order, append it to
-     `PRE_ROUTE_CHOICE_FIELDS` or `POST_TURN_CHOICE_FIELDS` (and update
-     `is_multi_choice_field()` if it is multi-choice), and bump
-     `LFM2D_PRE_ROUTE_VERSION` or `LFM2D_POST_TURN_VERSION`.
-   - Update `lfm2d_to_systemone()` only if adding a new non-binary score/choice
-     type beyond `yes`/`no` and `task_kind`/`turn_outcome`.
-4. **`orchestrator/src/typesafe_judge/decision.rs`**: Wire the field into
+   The OpenJev shadow reuses these question definitions verbatim (it POSTs the
+   same `questions` array to `/v1/systemone`), so one change here propagates to
+   both providers.
+3. **`orchestrator/src/typesafe_judge/decision.rs`**: Wire the field into
    `decide_pre_route()` or `decide_post_turn()` and `JudgeEscalationSignals`.
-   Both `jev-1.14.0` and `lfm2d` pick up the new rule automatically.
+   Both `jev-1.14.0` and the OpenJev shadow pick up the new rule
+   automatically.
 
-Preserve these `lfm2d`-specific invariants when editing specs:
-
-- **Raw JSON constants & key order**: Keep `LFM2D_*_SPEC_JSON` as raw string
-  literals (never `serde_json::json!()`, which sorts keys alphabetically), with
-  `properties` keys ordered identically to `required` and
-  `additionalProperties: false` — `lfm2d` hashes exact bytes for spec `id` and
-  walks `required` sequentially.
-- **Describe-then-read ordering**: Keep the leading `gist` string field first
-  in `required` so `lfm2d` grounds the state before reading choice probabilities.
-- **Runtime cache & input sanitization**: `lfm2d` holds up to 8 runtime-uploaded
-  specs (LRU) and auto-reuploads on `404`. `format_lfm2d_input()` keeps
-  `state.input` single-line and strips control tokens (`<|im_start|>`,
-  `<|im_end|>`, `<think>`, etc.).
-- **Calibration checks**: Inspect
-  `decision_metadata->'lfm2d_diagnostics'->'field_metrics'->'<field>'` for
-  `sequence_mass` (near `0.0` indicates natural selection; deeply negative
-  indicates grammar-forced completion) and `margin` before promoting any `lfm2d`
-  signal.
+The OpenJev shadow (`openjev_shadow.rs`) has no provider-specific spec JSON to
+maintain — it sends the shared question set and parses the Jev-compatible
+response through the same `decision.rs` truth table. The only provider-specific
+pieces are the FIFO queue plumbing and the `decision_metadata` keys it attaches
+(`orchestrator_queue_wait_ms`, `shadow_only`, plus the parsed decision fields).
 
 Summarize agreement rate and median latency across versions in `agentstack_capture`:
 
@@ -198,25 +202,25 @@ Summarize agreement rate and median latency across versions in `agentstack_captu
 SELECT
     ts.phase,
     ts.questions_version AS ts_version,
-    lfm.questions_version AS lfm_version,
+    ojv.questions_version AS ojv_version,
     COUNT(*) AS paired_evals,
-    ROUND(100.0 * AVG((ts.decision_taken = lfm.decision_taken)::int), 1) AS decision_agree_pct,
-    ROUND(100.0 * AVG((ts.decision_metadata->>'task_kind' = lfm.decision_metadata->>'task_kind')::int), 1) AS task_kind_agree_pct,
+    ROUND(100.0 * AVG((ts.decision_taken = ojv.decision_taken)::int), 1) AS decision_agree_pct,
+    ROUND(100.0 * AVG((ts.decision_metadata->>'task_kind' = ojv.decision_metadata->>'task_kind')::int), 1) AS task_kind_agree_pct,
     PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ts.latency_ms) AS ts_p50_ms,
-    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY lfm.latency_ms) AS lfm_p50_ms
+    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ojv.latency_ms) AS ojv_p50_ms
 FROM typesafe_judgments ts
-JOIN typesafe_judgments lfm
-  ON lfm.exchange_id = ts.exchange_id
- AND lfm.phase = ts.phase
+JOIN typesafe_judgments ojv
+  ON ojv.exchange_id = ts.exchange_id
+ AND ojv.phase = ts.phase
 WHERE ts.provider = 'typesafe'
-  AND lfm.provider = 'lfm2d'
+  AND ojv.provider = 'openjev'
   AND ts.http_status = 200
-  AND lfm.http_status = 200
+  AND ojv.http_status = 200
 GROUP BY 1, 2, 3
 ORDER BY 1, 2;
 ```
 
-Compare `post_turn` scope-creep and goal-accomplishment shadow telemetry (`post_turn_v2` vs `lfm2d_post_turn_v2`):
+Compare `post_turn` scope-creep and goal-accomplishment shadow telemetry:
 
 ```sql
 SELECT
@@ -226,18 +230,16 @@ SELECT
     (ts.decision_metadata->>'scope_creep')::numeric AS ts_scope_creep,
     (ts.decision_metadata->>'flag_scope_creep')::boolean AS ts_flag_scope,
     ts.decision_metadata->>'request_accomplished' AS ts_accomplished,
-    (lfm.decision_metadata->>'scope_creep')::numeric AS lfm_scope_creep,
-    (lfm.decision_metadata->>'flag_scope_creep')::boolean AS lfm_flag_scope,
-    lfm.decision_metadata->>'request_accomplished' AS lfm_accomplished,
-    lfm.decision_metadata->'lfm2d_diagnostics'->'described'->0->>'value' AS lfm_gist
+    (ojv.decision_metadata->>'scope_creep')::numeric AS ojv_scope_creep,
+    (ojv.decision_metadata->>'flag_scope_creep')::boolean AS ojv_flag_scope,
+    ojv.decision_metadata->>'request_accomplished' AS ojv_accomplished
 FROM typesafe_judgments ts
-JOIN typesafe_judgments lfm
-  ON lfm.exchange_id = ts.exchange_id
- AND lfm.phase = 'post_turn'
+JOIN typesafe_judgments ojv
+  ON ojv.exchange_id = ts.exchange_id
+ AND ojv.phase = 'post_turn'
 WHERE ts.phase = 'post_turn'
   AND ts.provider = 'typesafe'
-  AND lfm.provider = 'lfm2d'
-  AND ts.questions_version = 'post_turn_v2'
+  AND ojv.provider = 'openjev'
 ORDER BY ts.created_at DESC
 LIMIT 25;
 ```
@@ -391,10 +393,13 @@ Optional:
 | `TYPESAFE_POST_TURN_ENABLED` | `true` | Enables async post-turn flywheel labeling and unverified-claim detection. |
 | `TYPESAFE_PRE_ROUTE_SHADOW_ONLY` | `false` | Logs pre-route Jev judgments to `typesafe_judgments` without altering routing decisions. |
 | `TYPESAFE_REPO_ALLOWLIST` | unset | Optional comma-separated repo filter for TypeSafe calls (empty allows all repos). |
-| `LFM2D_SHADOW_URL` | unset (`http://127.0.0.1:8099` in `compose.lean.yaml`) | Base URL for async non-blocking `lfm2d` (`/v1/opinion`) shadow judgments alongside TypeSafe Jev. |
-| `LFM2D_SHADOW_TIMEOUT_MS` | `30000` | Per-call active execution timeout in ms for background `lfm2d` shadow calls (minimum `500`, excludes FIFO queue wait). |
-| `LFM2D_SHADOW_USE_CACHE` | `true` | Enables `lfm2d` state/described KV cache reuse across turns. |
-| `LFM2D_SHADOW_QUEUE_CAPACITY` | `512` | Bounded FIFO queue capacity for sequential background `lfm2d` shadow evaluations (minimum `16`). |
+| `OPENJEV_SHADOW_URL` | unset (`http://127.0.0.1:3000` in `compose.lean.yaml`) | Base URL for async non-blocking OpenJev (`/v1/systemone`) shadow judgments alongside TypeSafe Jev. |
+| `OPENJEV_SHADOW_TIMEOUT_MS` | `30000` | Per-call active execution timeout in ms for background OpenJev shadow calls (minimum `500`, excludes FIFO queue wait). |
+| `OPENJEV_SHADOW_MODEL` | `openjev` | Model name reported in OpenJev shadow capture rows. |
+| `OPENJEV_SHADOW_TOKEN` | unset | Optional bearer token for the openjev-server endpoint. |
+| `HISTORY_COMPACTION_ENABLED` | `false` (`true` in `compose.lean.yaml`) | Enables head+tail clamping of old tool results in message histories before forwarding. |
+| `HISTORY_KEEP_RECENT_TURNS` | `3` | Assistant turns kept intact at the tail of the history. |
+| `HISTORY_CLAMP_BYTES` | `1500` | Tool results larger than this many bytes get head+tail clamped. |
 | `CAPTURE_POSTGRES_DB` | `agentstack_capture` | Capture database dumped/restored by `scripts/backup.sh` and `scripts/restore.sh`. |
 | `INCLUDE_QDRANT` | `auto` | Controls Qdrant snapshots in `scripts/backup.sh` (`auto`, `true`, `false`). |
 

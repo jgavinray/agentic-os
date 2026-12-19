@@ -5,7 +5,7 @@ A local-first agent operating environment — a Rust orchestrator that sits betw
 ## Architecture
 
 ```
-Clients -> Orchestrator -> [PGSQL state + capture, optional Qdrant, direct Fleet backends (TensorFold/vLLM/OpenAI) or LiteLLM] [+ optional TypeSafe Jev / local lfm2d shadow]
+Clients -> Orchestrator -> [PGSQL state + capture, optional Qdrant, direct Fleet backends (TensorFold/vLLM/OpenAI) or LiteLLM] [+ optional TypeSafe Jev / local OpenJev shadow]
 ```
 
 The orchestrator is the "brain stem." Models are interchangeable compute units.
@@ -22,7 +22,10 @@ The orchestrator is the "brain stem." Models are interchangeable compute units.
 | `routes/` | Control-plane & observability routes (`health.rs`, `observability.rs`, `tools.rs`, `validations.rs`, `sessions.rs`, `checkpoints.rs`, `search.rs`) |
 | `live_status.rs` | Live status SSE hub (`/status/live`, `/events/stream`), prefill progress & ETA ticks in reasoning streams |
 | `loop_guard.rs` | Mid-stream CoT/text repetition watchdog, empty length-truncation detection, message-history loop signals |
-| `typesafe_judge/` | Opt-in TypeSafe System One (`Jev`) pre-route & post-turn evaluator (`decision.rs`, `questions.rs`, `state_builder.rs`, `store.rs`) + parallel `lfm2d` FIFO shadow engine (`lfm2d_shadow.rs`) |
+| `history_compaction.rs` | Head+tail clamping of old tool results in message histories (`history-compaction-v1`) |
+| `scope_drift.rs` | Scope-drift watchdog on streaming response content |
+| `health_signals.rs` | Per-lane freshness registry for `/health/signals` (lane traffic, judge lanes) |
+| `typesafe_judge/` | Opt-in TypeSafe System One (`Jev`) pre-route & post-turn evaluator (`decision.rs`, `questions.rs`, `state_builder.rs`, `store.rs`) + parallel OpenJev FIFO shadow engine (`openjev_shadow.rs`)|
 | `db/` | Postgres schema, queries, trajectory queries, context pack builder |
 | `context_packing/`, `context_search/`, `context_artifacts/` | Layered context compilation, RRF hybrid recall (Qdrant + Postgres FTS), durable artifact promotion |
 | `request_classification/`, `orchestration_policy/`, `tool_mediation/` | Deterministic pre-LLM intent/risk classifier, operating envelope derivation, tool shaping & `/tools/authorize` |
@@ -88,6 +91,8 @@ plumbing and are not evidence that intent mediation is correct.
 - **Persistence**: Events stored to Postgres + best-effort Qdrant; optional raw wire/judgment capture stored in `agentstack_capture`
 - **Summarizer**: Background loop (enabled when `SUMMARIZER_BASE_URL` is configured, disabled cleanly in lean mode)
 - **Loop guard & live ticks**: Mid-stream `StreamLoopWatchdog` aborts runaway CoT/text loops early; `[agentic-os]` prefill/ETA ticks in reasoning streams are stripped automatically on re-entry
+- **Fleet routing extras**: KV-affinity bonus in role-based backend selection, fleet signal freshness checks (`/health/signals`), closed-loop post-escalation outcome check
+- **History compaction**: `HISTORY_COMPACTION_ENABLED` clamps old tool results head+tail before forwarding (lean stack enables it)
 
 ## Conventions
 
