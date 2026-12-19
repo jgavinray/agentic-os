@@ -67,7 +67,59 @@ fn is_synthetic_user_wrapper(text: &str) -> bool {
         || trimmed.starts_with("<recap>")
         || trimmed.starts_with("<title-request>")
         || trimmed.starts_with("<composer-prediction>")
+        || trimmed.starts_with("<advisory ")
         || trimmed.starts_with("Context replaced.")
+}
+
+/// Classify the provenance of the turn the pre-route judge is asked about.
+///
+/// - `"fresh_user"`: genuine user-authored text.
+/// - `"wrapper_injection"`: harness-injected machinery text (e.g. aggregated
+///   model `<advisory ...>` reviews) that happens to arrive in the user slot.
+///   The judge still evaluates it, but eval queries can exclude it from
+///   user-intent measurements.
+/// - `"pasted_transcript"`: user-pasted `<chat>...</chat>` transcript. The
+///   inner text is genuine user-authored content; the tag is provenance only.
+/// - `"tool_hop"`: the request is a mid-loop hop (last message is tool-role
+///   on the OpenAI path, or a user message carrying only tool_result blocks
+///   on the Anthropic path).
+pub fn classify_turn_kind(user_content: &str, payload: &Value, is_anthropic: bool) -> &'static str {
+    let trimmed = user_content.trim();
+    if trimmed.starts_with("<advisory ") {
+        return "wrapper_injection";
+    }
+    if trimmed.starts_with("<chat>") {
+        return "pasted_transcript";
+    }
+    if let Some(messages) = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|m| m.last())
+    {
+        let role = messages.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "tool" {
+            return "tool_hop";
+        }
+        if is_anthropic && role == "user" {
+            if let Some(blocks) = messages.get("content").and_then(Value::as_array) {
+                let has_tool_result = blocks
+                    .iter()
+                    .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+                if has_tool_result {
+                    let non_tool_text: String = blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) != Some("tool_result"))
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if non_tool_text.trim().is_empty() {
+                        return "tool_hop";
+                    }
+                }
+            }
+        }
+    }
+    "fresh_user"
 }
 
 fn extract_text(val: Option<&Value>) -> String {
@@ -220,11 +272,13 @@ pub fn build_pre_route_state(
         .collect();
 
     let recent_tool_outputs = extract_recent_tool_outputs(Some(payload), is_anthropic);
+    let turn_kind = classify_turn_kind(user_content, payload, is_anthropic);
 
     json!({
         "repo": repo,
         "task": task,
         "latest_user_message": redact_and_truncate(user_content, MAX_TURN_TEXT_CHARS),
+        "turn_kind": turn_kind,
         "has_prior_turns": has_prior_turns,
         "recent_turns": recent_turns,
         "recent_tool_outputs": recent_tool_outputs,
@@ -367,4 +421,74 @@ pub fn should_invoke_pre_route(
         }
     }
     tool_turns_since_user > 0 && tool_turns_since_user % 6 == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classify_turn_kind_fresh_user() {
+        let payload = json!({"messages": [{"role": "user", "content": "Fix the bug"}]});
+        assert_eq!(classify_turn_kind("Fix the bug", &payload, false), "fresh_user");
+    }
+
+    #[test]
+    fn classify_turn_kind_wrapper_injection() {
+        let payload = json!({"messages": [{"role": "user", "content": "<advisory severity=\"concern\">review</advisory>"}]});
+        assert_eq!(
+            classify_turn_kind("<advisory severity=\"concern\">review</advisory>", &payload, false),
+            "wrapper_injection"
+        );
+    }
+
+    #[test]
+    fn classify_turn_kind_pasted_transcript() {
+        let payload = json!({"messages": [{"role": "user", "content": "<chat><user>review this</user></chat>"}]});
+        assert_eq!(
+            classify_turn_kind("<chat><user>review this</user></chat>", &payload, false),
+            "pasted_transcript"
+        );
+    }
+
+    #[test]
+    fn classify_turn_kind_tool_hop_openai() {
+        let payload = json!({"messages": [
+            {"role": "user", "content": "Fix the bug"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "1"}]},
+            {"role": "tool", "content": "output text"}
+        ]});
+        assert_eq!(classify_turn_kind("Fix the bug", &payload, false), "tool_hop");
+    }
+
+    #[test]
+    fn classify_turn_kind_tool_hop_anthropic() {
+        let payload = json!({"messages": [
+            {"role": "user", "content": "Fix the bug"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "1"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": "output"}]}
+        ]});
+        assert_eq!(classify_turn_kind("Fix the bug", &payload, true), "tool_hop");
+    }
+
+    #[test]
+    fn classify_turn_kind_steering_with_tool_result_and_text() {
+        let payload = json!({"messages": [
+            {"role": "user", "content": "Fix the bug"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "1"}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "1", "content": "output"},
+                {"type": "text", "text": "Actually, rewrite it completely"}
+            ]}
+        ]});
+        assert_eq!(classify_turn_kind("Actually, rewrite it completely", &payload, true), "fresh_user");
+    }
+
+    #[test]
+    fn is_synthetic_user_wrapper_covers_advisory() {
+        assert!(is_synthetic_user_wrapper("<advisory severity=\"concern\">review</advisory>"));
+        assert!(!is_synthetic_user_wrapper("<chat><user>review</user></chat>"));
+        assert!(!is_synthetic_user_wrapper("Real user request"));
+    }
 }

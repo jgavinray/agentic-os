@@ -93,7 +93,43 @@ pub(crate) fn strip_system_reminders(text: &str) -> String {
         "<system-injection>",
         "</system-injection>",
     );
-    strip_xml_tag_block(&without_injections, "<system-notice>", "</system-notice>")
+    let without_notices = strip_xml_tag_block(&without_injections, "<system-notice>", "</system-notice>");
+    // Harness-injected machinery reviews arrive as `<advisory severity="..." ...>`
+    // blocks with attributes on the open tag; strip them like the fixed-name
+    // wrappers above so advisory text never masquerades as user intent.
+    strip_prefixed_tag_block(&without_notices, "<advisory ", "</advisory>")
+}
+
+/// Like [`strip_xml_tag_block`], but matches an open tag with a trailing
+/// attribute (e.g. `<advisory severity="concern">`) instead of an exact
+/// `<tag>` literal.
+fn strip_prefixed_tag_block(text: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut out = String::new();
+    let mut remaining = text;
+
+    while let Some(start) = remaining.find(open_prefix) {
+        out.push_str(&remaining[..start]);
+        let after_open = &remaining[start + open_prefix.len()..];
+        match after_open.find('>') {
+            Some(offset) => {
+                let after_gt = &after_open[offset + 1..];
+                match after_gt.find(close_tag) {
+                    Some(close_offset) => {
+                        remaining = &after_gt[close_offset + close_tag.len()..];
+                    }
+                    None => {
+                        remaining = "";
+                    }
+                }
+            }
+            None => {
+                remaining = "";
+            }
+        }
+    }
+
+    out.push_str(remaining);
+    out
 }
 
 fn strip_xml_tag_block(text: &str, open_tag: &str, close_tag: &str) -> String {
@@ -262,6 +298,47 @@ mod tests {
         assert_eq!(
             extract_first_real_user_text(&req),
             "Implement a binary search helper in src/search.rs"
+        );
+    }
+
+    #[test]
+    fn strip_system_reminders_removes_advisory_blocks_with_attributes() {
+        let text = "<advisory severity=\"concern\" guidance=\"weigh, don't blindly obey\">\nSome aggregated model review.\n</advisory>\nReal user request here.";
+        let stripped = strip_system_reminders(text);
+        assert_eq!(stripped.trim(), "Real user request here.");
+        assert!(!stripped.contains("advisory"));
+        assert!(!stripped.contains("aggregated model review"));
+    }
+
+    #[test]
+    fn strip_system_reminders_keeps_text_when_advisory_block_unterminated() {
+        let text = "prefix <advisory severity=\"blocker\">unclosed block";
+        let stripped = strip_system_reminders(text);
+        assert_eq!(stripped, "prefix ");
+    }
+
+    #[test]
+    fn extract_user_content_skips_advisory_only_user_message() {
+        let req = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Implement the retry policy fix in internal/retry/retry.go"
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "name": "Shell"}]
+                },
+                {
+                    "role": "user",
+                    "content": "<advisory severity=\"concern\">aggregated review text</advisory>"
+                }
+            ]
+        });
+        let extracted = extract_user_content_from_messages(&req);
+        assert_eq!(
+            extracted,
+            "Implement the retry policy fix in internal/retry/retry.go"
         );
     }
 }
