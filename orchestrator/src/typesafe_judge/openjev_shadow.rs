@@ -305,6 +305,7 @@ impl OpenJevShadowCore {
                                 "task_kind_probability": dec.task_kind_probability,
                                 "probabilities": dec.probabilities,
                                 "signals": dec.signals,
+                                "turn_kind": ctx.state.get("turn_kind").and_then(Value::as_str).unwrap_or("fresh_user"),
                             }),
                         )
                     }

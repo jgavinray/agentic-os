@@ -281,6 +281,7 @@ impl TypeSafeJudge {
                         "reaction_probability": decision.reaction_probability,
                         "probabilities": decision.probabilities,
                         "signals": decision.signals,
+                        "turn_kind": state.get("turn_kind").and_then(Value::as_str).unwrap_or("fresh_user"),
                     })),
                     error_message: None,
                 };
