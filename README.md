@@ -1,6 +1,6 @@
 # agentic-os
 
-A local-first agent observability and orchestration substrate for LLM clients. It provides OpenAI-compatible and Anthropic-compatible proxy endpoints, direct multi-backend TensorFold/vLLM/OpenAI fleet routing (or LiteLLM passthrough), persistent engineering memory, semantic and full-text recall, automated context packing, deterministic pre-LLM request classification and orchestration policy, deterministic tool mediation, live streaming status/heartbeats, mid-stream repetition loop guards, summarization, and optional TypeSafe System One (`Jev`) + parallel `lfm2d` shadow evaluation.
+A local-first agent observability and orchestration substrate for LLM clients. It provides OpenAI-compatible and Anthropic-compatible proxy endpoints, direct multi-backend TensorFold/vLLM/OpenAI fleet routing (or LiteLLM passthrough), persistent engineering memory, semantic and full-text recall, automated context packing, deterministic pre-LLM request classification and orchestration policy, deterministic tool mediation, live streaming status/heartbeats, mid-stream repetition loop guards, history compaction, fleet signal health checks, summarization, and optional TypeSafe System One (`Jev`) + parallel local OpenJev shadow evaluation.
 
 ## What This Solves
 
@@ -14,14 +14,14 @@ agentic-os makes that workflow observable. It records structured engineering mem
 - It preserves validation outcomes, failure signatures, patches, retries, sampling parameters, and token usage as queryable memory.
 - It reconstructs the lifecycle of a user intent from request through context, request classification, model calls, tools, validations, patches, and final result.
 - It mediates client-provided tools so the model sees safer canonical choices, and clients can ask agentic-os to authorize tool calls before execution.
-- It stays local-first with deterministic Rust routing/escalation truth tables, while supporting optional opt-in System One classification (`TypeSafe Jev` + parallel local `lfm2d` shadow capture).
+- It stays local-first with deterministic Rust routing/escalation truth tables, while supporting optional opt-in System One classification (`TypeSafe Jev` + parallel local OpenJev shadow capture).
 
 ```
 Full stack (compose.yaml):
 Claude Code / opencode / omp / curl -> Rust orchestrator -> Postgres, Qdrant, LiteLLM, llama.cpp summarizer
 
 Lean direct-fleet stack (compose.lean.yaml):
-Claude Code / opencode / omp / curl -> Rust orchestrator -> Postgres + direct backends (fleet.json) [+ local lfm2d / TypeSafe Jev]
+Claude Code / opencode / omp / curl -> Rust orchestrator -> Postgres + direct backends (fleet.json) [+ local OpenJev shadow / TypeSafe Jev]
 ```
 
 ## Quick Start
@@ -80,6 +80,7 @@ All endpoints except health checks require `Authorization: Bearer <key>`.
 | `/events/append` | POST | Store a memory event and best-effort vector index it. |
 | `/events/stream` | GET | Live SSE stream of orchestrator routing, prefill progress, escalation, and loop-guard events (filterable by `?repo=`). |
 | `/status/live` | GET | JSON snapshot of active requests and recent live status events (filterable by `?repo=`). |
+| `/health/signals` | GET | Per-lane freshness of decision signals (lane traffic, TypeSafe/OpenJev judge rows) with per-lane budgets; registry-shaped so new lanes are one row. |
 | `/context/pack` | POST | Return a layered context pack for a repo/task. |
 | `/context/artifacts` | GET, POST | List or register compiled context artifacts (`?repo=` / `?session_id=`). |
 | `/cache/stats` | GET | Return context cache size, TTL, and `vllm_cache_observations` stats. |
@@ -180,10 +181,13 @@ Rate limiting applies per API key to `/v1/chat/completions` and `/v1/messages`. 
 | `TYPESAFE_POST_TURN_ENABLED` | `true` | Enables async post-turn flywheel & scope/accomplishment shadow labeling. |
 | `TYPESAFE_PRE_ROUTE_SHADOW_ONLY` | `false` | Records pre-route Jev judgments without affecting routing decisions. |
 | `TYPESAFE_REPO_ALLOWLIST` | unset | Optional comma-separated repo filter for TypeSafe evaluations. |
-| `LFM2D_SHADOW_URL` | unset (`http://127.0.0.1:8099` in `compose.lean.yaml`) | Base URL for non-blocking parallel `lfm2d` (`/v1/opinion`) shadow evaluation. |
-| `LFM2D_SHADOW_TIMEOUT_MS` | `30000` | Active per-call timeout in ms for background `lfm2d` evaluations (excludes FIFO wait). |
-| `LFM2D_SHADOW_USE_CACHE` | `true` | Enables `lfm2d` state/described KV cache reuse. |
-| `LFM2D_SHADOW_QUEUE_CAPACITY` | `512` | Bounded single-worker FIFO queue capacity for `lfm2d` shadow calls. |
+| `OPENJEV_SHADOW_URL` | unset (`http://127.0.0.1:3000` in `compose.lean.yaml`) | Base URL for non-blocking parallel OpenJev (`/v1/systemone`) shadow evaluation against a local openjev-server (Jev-compatible). |
+| `OPENJEV_SHADOW_TIMEOUT_MS` | `30000` | Active per-call timeout in ms for background OpenJev evaluations (excludes FIFO wait). |
+| `OPENJEV_SHADOW_MODEL` | `openjev` | Model name reported in shadow capture rows. |
+| `OPENJEV_SHADOW_TOKEN` | unset | Optional bearer token for the openjev-server endpoint. |
+| `HISTORY_COMPACTION_ENABLED` | `false` (`true` in `compose.lean.yaml`) | Enables head+tail clamping of old tool results in message histories before forwarding. |
+| `HISTORY_KEEP_RECENT_TURNS` | `3` | Assistant turns kept intact at the tail of the history. |
+| `HISTORY_CLAMP_BYTES` | `1500` | Tool results larger than this many bytes get head+tail clamped. |
 | `AGENTIC_STRONG_PREFIX_CANARY_API_BASE` | `http://host.docker.internal:8001/v1` | OpenAI-compatible backend base URL for the disabled-by-default prefix-cache canary LiteLLM alias. |
 | `AGENTIC_STRONG_PREFIX_CANARY_API_KEY` | `local-key` | API key for the prefix-cache canary backend. |
 | `PREFIX_CACHE_CANARY_ENABLED` | `false` | Enables namespace-allowlisted routing from `agentic/strong` to `agentic/strong-prefix-canary`. |

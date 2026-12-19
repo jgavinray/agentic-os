@@ -1,6 +1,6 @@
 # Architecture
 
-agentic-os is a single-node Rust orchestrator that fronts direct multi-backend TensorFold/vLLM/OpenAI fleets (`fleet.json`) or LiteLLM-compatible model APIs, adding durable engineering memory, optional vector recall, trajectory observability, deterministic tool mediation, live streaming status/loop guards, and optional System One (`TypeSafe Jev` + parallel `lfm2d`) judgment capture.
+agentic-os is a single-node Rust orchestrator that fronts direct multi-backend TensorFold/vLLM/OpenAI fleets (`fleet.json`) or LiteLLM-compatible model APIs, adding durable engineering memory, optional vector recall, trajectory observability, deterministic tool mediation, live streaming status/loop guards, history compaction, fleet signal health checks, and optional System One (`TypeSafe Jev` + parallel local OpenJev) judgment capture.
 
 ## Public Endpoints
 
@@ -149,13 +149,13 @@ When `FLEET_CONFIG_PATH` or `FLEET_CONFIG_JSON` is configured (`orchestrator/src
 - **Live status hub (`orchestrator/src/live_status.rs`):** Streams request lifecycle, routing, escalation, loop-guard, and estimated prefill progress (`%` + ETA ticks every `STREAM_HEARTBEAT_INTERVAL_MS`) to `/status/live`, `/events/stream`, and (when `STREAM_STATUS_IN_REASONING=true`) into `[agentic-os]` delta reasoning/thinking chunks stripped automatically on re-entry.
 - **Stream loop guard (`orchestrator/src/loop_guard.rs`):** `StreamLoopWatchdog` scans rolling SSE reasoning and content tails mid-stream to abort degenerate verbatim/8-gram repetition spirals before `max_tokens` exhausts, detects empty `length` / `max_tokens` reasoning truncations, and inspects message history for 3+ identical tool calls or trailing tool errors.
 
-## Opt-In System One Judges (`TypeSafe Jev` & Parallel `lfm2d`)
+## Opt-In System One Judges (`TypeSafe Jev` & Parallel OpenJev)
 
 When `TYPESAFE_API_KEY` is configured (`orchestrator/src/typesafe_judge/`), the orchestrator optionally queries TypeSafe Jev (`/v1/systemone`) with redacted sliding-window state while keeping truth-table decisions deterministic in Rust:
 
 - **`pre_route` gate:** Runs on new real user turns, error/loop warnings, or every 6th assistant tool hop (`TYPESAFE_PRE_ROUTE_ENABLED=true`; fails open on error/timeout).
 - **`post_turn` flywheel & shadow telemetry:** Runs asynchronously after stream completion (`post_turn_v2`) to label `turn_outcome`, `verification_passed`, `unverified_completion_claim`, plus shadow-only `scope_creep` and `request_accomplished`.
-- **Parallel `lfm2d` shadow (`LFM2D_SHADOW_URL`):** Enqueues every `pre_route` and `post_turn` state into a non-blocking single-worker FIFO queue (`LFM2D_SHADOW_QUEUE_CAPACITY=512`) calling local `lfm2d` (`/v1/opinion`) and logging paired results alongside Jev in `agentstack_capture.typesafe_judgments`.
+- **Parallel OpenJev shadow (`OPENJEV_SHADOW_URL`):** Enqueues every `pre_route` and `post_turn` state into a non-blocking single-worker FIFO queue calling a local openjev-server (Jev-compatible `POST /v1/systemone`) and logging paired results alongside Jev in `agentstack_capture.typesafe_judgments` as `provider='openjev'`. Queue backlog wait is captured in `decision_metadata->>'orchestrator_queue_wait_ms'`.
 
 ## Startup Order
 
@@ -166,7 +166,7 @@ On boot the orchestrator:
 3. Acquires the single-writer advisory lock on `agentstack`.
 4. Runs embedded refinery migrations.
 5. Best-effort initializes Qdrant if `QDRANT_URL` is configured.
-6. Loads optional local ONNX embedder, optional sentiment model, and optional `TypeSafeJudge` / `lfm2d` shadow client.
+6. Loads optional local ONNX embedder, optional sentiment model, and optional `TypeSafeJudge` / OpenJev shadow client.
 7. Runs startup harness/classification/feature backfills in background (`STARTUP_BACKFILL_BLOCKING=false`, or synchronously before bind when `true`).
 8. Starts trajectory idle sweep, optional summarizer loop, periodic harness repair, and the HTTP server.
 
