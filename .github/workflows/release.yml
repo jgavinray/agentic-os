@@ -66,6 +66,8 @@ jobs:
           cache-to: type=gha,mode=max
 
   binaries:
+    # A release should not ship a tarball if the image build failed.
+    needs: image
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +84,10 @@ jobs:
 
       - name: Bundle tarball
         run: |
-          dir="agentic-os-${GITHUB_REF_NAME}-linux-amd64"
+          # Tag names may contain slashes (refs/tags/v1.0/beta); flatten
+          # them so the bundle dir and tar filename stay single-component.
+          safe_ref="${GITHUB_REF_NAME//\//_}"
+          dir="agentic-os-${safe_ref}-linux-amd64"
           mkdir "$dir"
           cp orchestrator/target/release/orchestrator "$dir"/
           cp orchestrator/target/release/orchestrator-maint "$dir"/
