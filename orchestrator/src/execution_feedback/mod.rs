@@ -43,7 +43,7 @@ pub use labels::{
     bounded_failure_category_label, bounded_failure_signature_label, bounded_validator_label,
     retry_trigger_category_from_payload, retry_trigger_category_from_signature, task_retry_type,
 };
-pub use parsing::{tool_results_from_sse, tool_results_from_value, CapturedToolResult};
+pub use parsing::{tool_results_from_request, tool_results_from_sse, tool_results_from_value, CapturedToolResult};
 pub use payloads::{
     compile_result_payload, lint_result_payload, patch_result_payload, remediation_payload,
     test_result_payload, tool_result_payload, validation_result_payload,
