@@ -418,16 +418,16 @@ fn spawn_typesafe_post_turn_evaluation(
                     "request_accomplished_probability": decision.request_accomplished_probability,
                     "escalated": escalated,
                 })),
-                correlation_id: trajectory_id.or(correlation_id),
-                parent_event_id: request_event_id,
-                trajectory_id,
-                attempt_index: trajectory.map(|t| t.attempt_index),
-                event_role: None,
-                task: None,
-                error_type: None,
-                error_description: None,
-            };
-            if let Err(e) = db::append_event_from_request(
+                    correlation_id: trajectory_id.or(correlation_id),
+                    parent_event_id: request_event_id,
+                    trajectory_id,
+                    attempt_index: trajectory.map(|t| t.attempt_index),
+                    event_role: Some("judgment".to_string()),
+                    task: None,
+                    error_type: None,
+                    error_description: None,
+                };
+                if let Err(e) = db::append_event_from_request(
                 &state.pool,
                 state.embedder.as_deref(),
                 state.qdrant_url.as_deref(),
