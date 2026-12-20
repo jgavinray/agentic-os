@@ -32,6 +32,7 @@ pub enum EventRole {
     Failure,
     Remediation,
     TrajectoryResult,
+    Judgment,
 }
 
 impl EventRole {
@@ -47,6 +48,7 @@ impl EventRole {
             Self::Failure => "failure",
             Self::Remediation => "remediation",
             Self::TrajectoryResult => "trajectory_result",
+            Self::Judgment => "judgment",
         }
     }
 
@@ -63,6 +65,7 @@ impl EventRole {
             "failure" => Self::Failure,
             "remediation" => Self::Remediation,
             "trajectory_result" => Self::TrajectoryResult,
+            "judgment" => Self::Judgment,
             _ => return None,
         })
     }
