@@ -125,6 +125,18 @@ impl FleetRole {
         }
     }
 
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "subagent" => Some(Self::Subagent),
+            "coder" => Some(Self::Coder),
+            "agent" => Some(Self::Agent),
+            "critic" => Some(Self::Critic),
+            "heavy" => Some(Self::Heavy),
+            _ => None,
+        }
+    }
+
     pub fn tier_rank(self) -> u8 {
         match self {
             Self::Fast | Self::Subagent => 0,
@@ -293,11 +305,16 @@ impl BackendConfig {
     }
 
     /// Whether the backend already has its full complement of in-flight requests.
+    /// Backends without an explicit `max_in_flight` default to
+    /// DEFAULT_MAX_IN_FLIGHT (external review item 5: a ~60 tok/s model
+    /// serves 2–4 concurrent requests well; unbounded pile-up queues
+    /// everything behind one generation).
     pub fn at_capacity(&self, in_flight_count: usize) -> bool {
-        match self.max_in_flight {
-            Some(limit) => in_flight_count >= limit,
-            None => false,
-        }
+        in_flight_count >= self.effective_max_in_flight()
+    }
+
+    pub fn effective_max_in_flight(&self) -> usize {
+        self.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT)
     }
 
     pub fn matches_model_name(&self, requested: &str) -> bool {
@@ -378,6 +395,10 @@ impl RiskProfile {
         false
     }
 }
+
+/// Default per-backend concurrency cap when `max_in_flight` is absent
+/// (external review item 5).
+pub const DEFAULT_MAX_IN_FLIGHT: usize = 3;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FleetConfig {

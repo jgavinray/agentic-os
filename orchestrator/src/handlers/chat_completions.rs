@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use crate::auth::{authenticate, check_rate_limit};
+use crate::fleet::KvGuardError;
 use crate::handlers_context::pack_context_into_req;
 use crate::handlers_litellm_attempt::prepare_litellm_attempt;
 use crate::handlers_openai_dispatch::handle_openai_non_streaming;
@@ -163,10 +164,15 @@ pub async fn chat_completions(
         .or_else(|| crate::proxy_support::conversation_sticky_key(&payload))
         .or(active_trajectory_id);
     let in_flight = state.live_status.in_flight_counts();
+    // Time-based routing (review items 2+5): snapshot the queued-token
+    // ledger and learned rates so scoring sees real load.
+    let load_snapshot = state.live_status.load_snapshot();
     let fleet_target = match state.fleet.resolve_with_load(
         &crate::fleet::RouteRequest {
             requested_model: Some(&requested_model),
             is_default_model: Some(!model_explicit),
+            expected_output_tokens: None,
+            load: load_snapshot,
             explicit_backend_id,
             trajectory_id: sticky_key,
             user_content: &user_content,
@@ -180,12 +186,40 @@ pub async fn chat_completions(
         &in_flight,
     ) {
         Ok(target) => target,
-        Err(kv_err) => {
+        Err(KvGuardError::Capacity(cap)) => {
+            // External review item 5: bounded admission — every suitable
+            // backend is at its concurrency cap. Tell the client when to
+            // retry instead of queueing behind a full backend.
             tracing::warn!(
                 endpoint = "chat/completions",
-                backend_id = %kv_err.backend_id,
-                estimated_prompt_tokens = kv_err.estimated_prompt_tokens,
-                max_safe_prompt_tokens = kv_err.max_safe_prompt_tokens,
+                role_backends = ?cap.role_backends,
+                retry_after_secs = cap.retry_after_secs,
+                "rejecting request: all role backends at capacity"
+            );
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("Retry-After", cap.retry_after_secs.to_string())],
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "type": "fleet_capacity_exhausted",
+                        "message": cap.to_string(),
+                        "role_backends": cap.role_backends,
+                        "retry_after_secs": cap.retry_after_secs,
+                    }
+                })),
+            )
+                .into_response();
+        }
+        Err(KvGuardError::Kv {
+            backend_id,
+            estimated_prompt_tokens,
+            max_safe_prompt_tokens,
+        }) => {
+            tracing::warn!(
+                endpoint = "chat/completions",
+                backend_id = %backend_id,
+                estimated_prompt_tokens,
+                max_safe_prompt_tokens,
                 "rejecting request: exceeds backend KV safety guard"
             );
             return (
@@ -193,10 +227,13 @@ pub async fn chat_completions(
                 axum::Json(serde_json::json!({
                     "error": {
                         "type": "kv_guard_exceeded",
-                        "message": kv_err.to_string(),
-                        "backend_id": kv_err.backend_id,
-                        "estimated_prompt_tokens": kv_err.estimated_prompt_tokens,
-                        "max_safe_prompt_tokens": kv_err.max_safe_prompt_tokens,
+                        "message": format!(
+                            "prompt (~{} tokens) exceeds safe KV/context guard ({} tokens) on backend '{}'",
+                            estimated_prompt_tokens, max_safe_prompt_tokens, backend_id
+                        ),
+                        "backend_id": backend_id,
+                        "estimated_prompt_tokens": estimated_prompt_tokens,
+                        "max_safe_prompt_tokens": max_safe_prompt_tokens,
                     }
                 })),
             )
@@ -227,6 +264,12 @@ pub async fn chat_completions(
                     "matched_risk_profiles": target.escalation.matched_risk_profiles,
                     "estimated_prompt_tokens": target.estimated_prompt_tokens,
                     "signals": trajectory_signals,
+                    // External review item 6: identity + time-based score in
+                    // the routing ledger, so routing decisions can be audited
+                    // per agent/conversation and against measured load.
+                    "agent_id": scope.agent_id,
+                    "conversation_id": scope.conversation_id,
+                    "score_seconds": target.score_seconds,
                 }
             }));
             (route, ep, target.prefix_mode, meta)
@@ -537,6 +580,14 @@ pub async fn chat_completions(
         feedback_meta.escalated,
         feedback_meta.estimated_prompt_tokens,
         Some(route.selection_reason.clone()),
+        // Ledger this request's queued work against its backend so
+        // concurrent routing decisions score it (review items 2+5).
+        (
+            feedback_meta.estimated_prompt_tokens.unwrap_or(0) as f64,
+            crate::fleet::FleetRole::parse(&feedback_meta.role)
+                .map(|r| crate::fleet::role_typical_output_tokens(&r))
+                .unwrap_or(0) as f64,
+        ),
     );
 
     if is_stream {
