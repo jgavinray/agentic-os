@@ -84,7 +84,14 @@ pub(crate) async fn handle_anthropic_non_streaming(
     record_success_usage(state, &usage, &model, &namespace, &repo);
 
     let assistant_content = extract_assistant_from_anthropic_response(&val);
-    let tool_results = crate::execution_feedback::tool_results_from_value(&val);
+    // Tool results live in the incoming request's messages (role=user with
+    // type=tool_result blocks), never in the upstream response, which only
+    // carries tool_use requests. Scan both; the request side is the one that
+    // actually yields results.
+    let tool_results = crate::execution_feedback::tool_results_from_value(&req)
+        .is_empty()
+        .then(|| crate::execution_feedback::tool_results_from_value(&val))
+        .unwrap_or_else(|| crate::execution_feedback::tool_results_from_value(&req));
     if let (Some(session_id), Some(trajectory)) = (session_id.as_deref(), trajectory) {
         persist_anthropic_trajectory_response(
             state,
