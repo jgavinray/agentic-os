@@ -258,7 +258,11 @@ fn interruption_diagnostic_request(
             "judge_turn_outcome": metadata.get("turn_outcome"),
             "judge_probability": metadata.get("request_accomplished_probability"),
             "boundary_reason": "new_user_message",
-            "final_status": "abandoned",
+            // Same status derive_status assigns to the trajectory_result, so
+            // the diagnostic channel never contradicts it. Under L0.2 this is
+            // "completed" when the trailing judgment gates it (the common case
+            // here), "succeeded" when a patch+validation chain also exists.
+            "final_status": crate::trajectory::summary_status::derive_status(source_events, boundary_reason).as_str(),
         })),
         correlation_id: Some(trajectory_id),
         parent_event_id: None,
@@ -319,6 +323,10 @@ mod tests {
         let metadata = req.metadata.expect("metadata");
         assert_eq!(metadata["judge_verdict"], "accomplished");
         assert_eq!(metadata["boundary_reason"], "new_user_message");
+        // L0.2: the diagnostic's final_status must match what derive_status
+        // assigns the trajectory_result — trailing accomplished judgment +
+        // NewUserMessage boundary classifies as "completed", not "abandoned".
+        assert_eq!(metadata["final_status"], "completed");
     }
 
     #[test]
