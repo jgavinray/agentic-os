@@ -515,19 +515,13 @@ impl FleetRouter {
     }
 
     fn get_sticky_route(&self, trajectory_id: Uuid) -> Option<StickyRoute> {
-        // Read lock only: lookups must not serialize on a write lock. The
-        // last_used touch is deferred to a separate short write (swarm review
-        // finding).
+        // Read lock only, no touch: every lookup used to take the write lock
+        // just to bump last_used, serializing concurrent lookups (swarm review
+        // finding). LRU recency from set_sticky is enough — an entry is
+        // refreshed when a route is written for it, which is the moment that
+        // matters for eviction.
         let sticky = self.sticky.read().ok()?;
-        let entry = sticky.get(&trajectory_id)?;
-        let route = entry.clone();
-        drop(sticky);
-        if let Ok(mut sticky) = self.sticky.write() {
-            if let Some(entry) = sticky.get_mut(&trajectory_id) {
-                entry.last_used = Instant::now();
-            }
-        }
-        Some(route)
+        sticky.get(&trajectory_id).cloned()
     }
 
     /// Reusable-prefix estimate for `backend_id`: the tokens already in its KV

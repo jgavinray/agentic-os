@@ -14,7 +14,7 @@ use crate::handlers_request::HandlerRequestScope;
 use crate::handlers_request_preparation::prepare_anthropic_litellm_request;
 use crate::handlers_streaming::handle_streaming_anthropic;
 use crate::handlers_trajectory::{
-    begin_and_persist_request, begin_and_persist_request_with_tool_flag,
+    begin_and_persist_request_with_tool_flag,
     find_or_create_capture_session,
 };
 use crate::local_reasoning::local_reasoning_selection;
@@ -166,8 +166,10 @@ pub async fn messages(
         }
     }
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
-    let sticky_key =
-        crate::proxy_support::conversation_sticky_key(&payload).or(active_trajectory_id);
+    let sticky_key = scope
+        .conversation_id
+        .or_else(|| crate::proxy_support::conversation_sticky_key(&payload))
+        .or(active_trajectory_id);
     let in_flight = state.live_status.in_flight_counts();
     let fleet_target = match state.fleet.resolve_with_load(
         &crate::fleet::RouteRequest {
