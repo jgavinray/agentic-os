@@ -1334,8 +1334,10 @@ fn capacity_exhausted_role_returns_error_not_last_resort_backend() {
         .unwrap_err();
     match err {
         KvGuardError::Capacity(cap) => {
-            // The escalated role (Coder) has exactly one backend; it is at cap.
-            assert_eq!(cap.role_backends, vec!["deepseek-v41-flash".to_string()]);
+            // Every backend was capacity-blocked (the Coder role's fallback
+            // chain tried Coder -> Agent -> Fast and found no headroom).
+            assert!(cap.role_backends.contains(&"deepseek-v41-flash".to_string()));
+            assert_eq!(cap.role_backends.len(), 4);
             assert!(cap.retry_after_secs >= 1);
         }
         other => panic!("expected Capacity error, got {other:?}"),
