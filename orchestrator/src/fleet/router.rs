@@ -32,6 +32,10 @@ struct CircuitState {
 #[derive(Clone, Debug)]
 pub struct RouteRequest<'a> {
     pub requested_model: Option<&'a str>,
+    /// True when the requested model is the orchestrator's DEFAULT_MODEL
+    /// (client omitted `model`) — such requests route by role instead of
+    /// pinning to the default model's backend.
+    pub is_default_model: Option<bool>,
     pub explicit_backend_id: Option<&'a str>,
     pub trajectory_id: Option<Uuid>,
     pub user_content: &'a str,
@@ -185,21 +189,29 @@ impl FleetRouter {
                 );
             }
         }
+        // Exact-model match honors an explicit client model request, but the
+        // orchestrator's DEFAULT_MODEL is a deployment default, not a client
+        // demand: pinning every default-model request to one backend starves
+        // the rest of the fleet (swarm review finding). When the request
+        // carries the default model, fall through to role-based selection.
         if let Some(requested_model) = req.requested_model {
-            if let Some(backend) = enabled.iter().copied().find(|b| {
-                b.matches_model_name(requested_model)
-                    && backend_supports_endpoint(b, req.is_anthropic_endpoint)
-            }) {
-                if !escalation.break_sticky_affinity {
-                    return self.finalize_target(
-                        backend,
-                        &enabled,
-                        estimated_tokens,
-                        escalation,
-                        req.trajectory_id,
-                        req.is_anthropic_endpoint,
-                        "exact_model_match",
-                    );
+            let is_default_model = req.is_default_model.unwrap_or(false);
+            if !is_default_model {
+                if let Some(backend) = enabled.iter().copied().find(|b| {
+                    b.matches_model_name(requested_model)
+                        && backend_supports_endpoint(b, req.is_anthropic_endpoint)
+                }) {
+                    if !escalation.break_sticky_affinity {
+                        return self.finalize_target(
+                            backend,
+                            &enabled,
+                            estimated_tokens,
+                            escalation,
+                            req.trajectory_id,
+                            req.is_anthropic_endpoint,
+                            "exact_model_match",
+                        );
+                    }
                 }
             }
         }
@@ -498,19 +510,24 @@ impl FleetRouter {
         }))
     }
 
-    pub fn pin_sticky(&self, trajectory_id: Uuid, backend_id: &str) {
-        self.set_sticky(trajectory_id, backend_id, 0);
-    }
-
     fn get_sticky(&self, trajectory_id: Uuid) -> Option<String> {
         self.get_sticky_route(trajectory_id).map(|r| r.backend_id)
     }
 
     fn get_sticky_route(&self, trajectory_id: Uuid) -> Option<StickyRoute> {
-        let mut sticky = self.sticky.write().ok()?;
-        let entry = sticky.get_mut(&trajectory_id)?;
-        entry.last_used = Instant::now();
-        Some(entry.clone())
+        // Read lock only: lookups must not serialize on a write lock. The
+        // last_used touch is deferred to a separate short write (swarm review
+        // finding).
+        let sticky = self.sticky.read().ok()?;
+        let entry = sticky.get(&trajectory_id)?;
+        let route = entry.clone();
+        drop(sticky);
+        if let Ok(mut sticky) = self.sticky.write() {
+            if let Some(entry) = sticky.get_mut(&trajectory_id) {
+                entry.last_used = Instant::now();
+            }
+        }
+        Some(route)
     }
 
     /// Reusable-prefix estimate for `backend_id`: the tokens already in its KV
@@ -524,7 +541,7 @@ impl FleetRouter {
             .unwrap_or(0)
     }
 
-    fn set_sticky(&self, trajectory_id: Uuid, backend_id: &str, prompt_tokens: usize) {
+    pub(crate) fn set_sticky(&self, trajectory_id: Uuid, backend_id: &str, prompt_tokens: usize) {
         let Ok(mut sticky) = self.sticky.write() else {
             return;
         };

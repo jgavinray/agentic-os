@@ -13,7 +13,10 @@ use crate::handlers_litellm_attempt::prepare_litellm_attempt;
 use crate::handlers_request::HandlerRequestScope;
 use crate::handlers_request_preparation::prepare_anthropic_litellm_request;
 use crate::handlers_streaming::handle_streaming_anthropic;
-use crate::handlers_trajectory::{begin_and_persist_request, find_or_create_capture_session};
+use crate::handlers_trajectory::{
+    begin_and_persist_request, begin_and_persist_request_with_tool_flag,
+    find_or_create_capture_session,
+};
 use crate::local_reasoning::local_reasoning_selection;
 use crate::proxy_support::{baseline_arm_selection, litellm_route, merge_request_metadata};
 use crate::request_policy::{
@@ -110,6 +113,7 @@ pub async fn messages(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty());
+    let model_explicit = payload.get("model").and_then(|v| v.as_str()).is_some();
     let model = payload
         .get("model")
         .and_then(|v| v.as_str())
@@ -168,6 +172,7 @@ pub async fn messages(
     let fleet_target = match state.fleet.resolve_with_load(
         &crate::fleet::RouteRequest {
             requested_model: Some(&model),
+            is_default_model: Some(!model_explicit),
             explicit_backend_id,
             trajectory_id: sticky_key,
             user_content: &user_content,
@@ -395,18 +400,18 @@ pub async fn messages(
         prompt_intervention_metadata,
         baseline_metadata,
     ]);
-    let (trajectory, request_event_id) = begin_and_persist_request(
-        &state,
-        session_id.as_deref(),
-        &repo,
-        &user_content,
-        request_metadata.clone(),
-    )
-    .await;
-    if let (Some(tid), Some(target)) = (trajectory.map(|t| t.trajectory_id), fleet_target.as_ref())
-    {
-        state.fleet.pin_sticky(tid, &target.backend.id);
-    }
+    let (trajectory, request_event_id) =
+        begin_and_persist_request_with_tool_flag(
+            &state,
+            session_id.as_deref(),
+            &repo,
+            &user_content,
+            request_metadata.clone(),
+            crate::proxy_support::payload_has_tool_results(&payload),
+        )
+        .await;
+    // Sticky affinity is already written by resolve_with_load under the
+    // lookup key; pin_sticky wrote an unreadable fresh trajectory id.
     // Clamp old tool results before context packing so evidence and
     // intervention metadata reflect pre-compaction state (archive-fork wiring).
     if state.history_compaction_enabled {

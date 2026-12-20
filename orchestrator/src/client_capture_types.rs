@@ -58,6 +58,22 @@ impl RawHttpCapture {
     }
 }
 
+/// Header names whose values are credentials and must never be captured raw
+/// (swarm review finding: raw capture stored Authorization/x-api-key
+/// unredacted).
+const REDACTED_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "x-agent-token",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+];
+
+fn is_redacted_header(name: &str) -> bool {
+    REDACTED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
 pub fn headers_to_json(headers: &HeaderMap) -> Value {
     let mut object = serde_json::Map::new();
     for (name, value) in headers {
@@ -65,12 +81,15 @@ pub fn headers_to_json(headers: &HeaderMap) -> Value {
             .entry(name.as_str().to_string())
             .or_insert_with(|| Value::Array(vec![]));
         if let Value::Array(values) = entry {
-            values.push(Value::String(
+            let rendered = if is_redacted_header(name.as_str()) {
+                "[REDACTED]".to_string()
+            } else {
                 value
                     .to_str()
                     .map(str::to_string)
-                    .unwrap_or_else(|_| format!("{:?}", value.as_bytes())),
-            ));
+                    .unwrap_or_else(|_| format!("{:?}", value.as_bytes()))
+            };
+            values.push(Value::String(rendered));
         }
     }
     Value::Object(object)
@@ -78,6 +97,28 @@ pub fn headers_to_json(headers: &HeaderMap) -> Value {
 
 pub fn to_json_bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue};
+
+    #[test]
+    fn auth_headers_are_redacted_in_capture() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HeaderName::from_static("authorization"), HeaderValue::from_static("Bearer sk-secret"));
+        headers.insert(HeaderName::from_static("x-api-key"), HeaderValue::from_static("sk-live-123"));
+        headers.insert(HeaderName::from_static("cookie"), HeaderValue::from_static("session=abc"));
+        headers.insert(HeaderName::from_static("x-agent-id"), HeaderValue::from_static("agent-alpha"));
+
+        let json = headers_to_json(&headers);
+        assert_eq!(json["authorization"][0], "[REDACTED]");
+        assert_eq!(json["x-api-key"][0], "[REDACTED]");
+        assert_eq!(json["cookie"][0], "[REDACTED]");
+        // non-credential headers pass through
+        assert_eq!(json["x-agent-id"][0], "agent-alpha");
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

@@ -232,7 +232,7 @@ fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
 
     // Previous turn ran on the warm backend; a real dispatch records its
     // prompt estimate via finalize_target -> set_sticky.
-    router.pin_sticky(tid, "glm53-flash-warm");
+    router.set_sticky(tid, "glm53-flash-warm", 0);
 
     let mut in_flight = HashMap::new();
     in_flight.insert("glm53-flash-warm".to_string(), 1);
@@ -241,6 +241,7 @@ fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
     let target = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(tid),
@@ -266,6 +267,7 @@ fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
     let cold_target = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(fresh_tid),
@@ -293,6 +295,7 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
     // Turn 1: Coder role picks deepseek-v41-flash
     let first = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -318,6 +321,7 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
     };
     let second = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -345,6 +349,7 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
     };
     let third = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -370,6 +375,7 @@ fn router_risk_profile_promotes_to_heavy_tier() {
     let payload = json!({"messages": [{"role": "user", "content": "debug nccl roce hang"}]});
     let target = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("claude-haiku-4-5"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -407,6 +413,7 @@ fn kv_guard_spills_over_or_rejects_oversized_prompt() {
 
     let target = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("deepseek-v41-flash"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -435,6 +442,7 @@ fn kv_guard_spills_over_or_rejects_oversized_prompt() {
     let tight_router = FleetRouter::new(tiny_fleet, PrefixMode::Strict);
     let err = tight_router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("deepseek-v41-flash"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -462,6 +470,7 @@ fn circuit_breaker_routes_around_unhealthy_backend() {
     let payload = json!({"messages": [{"role": "user", "content": "implement feature"}]});
     let target = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -570,6 +579,7 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     // OpenAI endpoint requesting opus / GLM-5.3-EXL3 routes straight to tensorfold-glm53.
     let openai_heavy = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("glm53"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -590,6 +600,7 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     // tensorfold-glm53 and selects an Anthropic-capable TensorFold backend instead.
     let anthropic_heavy = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("claude-opus-4-6"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -611,6 +622,7 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     // `auto` coding/implement prompt routes to primary worker (GLM-5.3-Flash).
     let auto_coder = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -631,6 +643,7 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     // `auto` debug/plan/critic prompt routes to critic/agent tier (dsv41).
     let auto_critic = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -652,6 +665,7 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     // Explicit critic alias (`deepseek-v41-flash`) resolves to tensorfold-dsv41-halo1 on both endpoints.
     let coder = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("deepseek-v41-flash"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -734,6 +748,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     let idle_target = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: None,
@@ -760,6 +775,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     let busy_target = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(spilled_tid),
@@ -788,6 +804,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     let tied_target = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: None,
@@ -811,6 +828,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     let critic_target = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: None,
@@ -841,6 +859,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     let escalated = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(spilled_tid),
@@ -913,6 +932,7 @@ fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
 
     let unescalated = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -935,6 +955,7 @@ fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
     // (dsv41, critic-only now) when explicitly requested.
     let throttled = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("dsv41"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -954,6 +975,7 @@ fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
     // Risk profile escalation preserves `High` effort even at high context.
     let risk_escalated = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -976,7 +998,7 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     let router = FleetRouter::new(cfg, PrefixMode::Strict);
     let payload = json!({"messages": [{"role": "user", "content": "continue"}]});
     let tid = Uuid::new_v4();
-    router.pin_sticky(tid, "tensorfold-dsv41-halo1");
+    router.set_sticky(tid, "tensorfold-dsv41-halo1", 0);
 
     // 1. Degenerate stream loop on OpenAI escalates off dsv41 to Heavy (tensorfold-glm53) with Medium effort.
     let loop_sig = TrajectorySignals {
@@ -986,6 +1008,7 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     };
     let openai_esc = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1006,9 +1029,10 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     // 2. Degenerate stream loop on Anthropic cannot route to OpenAI-only glm53 -> falls back cleanly
     //    to Anthropic-capable tensorfold-glm205 instead of staying stuck on dsv41!
     let tid_anth = Uuid::new_v4();
-    router.pin_sticky(tid_anth, "tensorfold-dsv41-halo1");
+    router.set_sticky(tid_anth, "tensorfold-dsv41-halo1", 0);
     let anth_esc = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid_anth),
@@ -1028,7 +1052,7 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     // 3. Repeated tool calls (>=3) break sticky affinity off dsv41: Implement intent
     //    (Coder) escalates one tier to Agent (glm205), off the pinned backend.
     let tid_tc = Uuid::new_v4();
-    router.pin_sticky(tid_tc, "tensorfold-dsv41-halo1");
+    router.set_sticky(tid_tc, "tensorfold-dsv41-halo1", 0);
     let tc_sig = TrajectorySignals {
         repeated_tool_calls: 3,
         last_failure_signature: Some("repeated_tool_call:bash".to_string()),
@@ -1036,6 +1060,7 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     };
     let tc_esc = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid_tc),
@@ -1061,7 +1086,7 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
     let router = FleetRouter::new(cfg, PrefixMode::Strict);
     let payload = json!({"messages": [{"role": "user", "content": "It sounds like you have entire scopes of work that need to be completed"}]});
     let tid = Uuid::new_v4();
-    router.pin_sticky(tid, "tensorfold-glm205");
+    router.set_sticky(tid, "tensorfold-glm205", 0);
 
     // 1. Implementation task pinned on glm205 with dissatisfied user + failing tools
     //    escalates Coder -> Agent tier off the pinned backend (qwen4-35b is the
@@ -1080,6 +1105,7 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
 
     let escalated = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1106,7 +1132,7 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
     // 2. Debugging task already at Agent tier with dissatisfied user + failing tools
     //    escalates further to Heavy (tensorfold-glm53).
     let tid_heavy = Uuid::new_v4();
-    router.pin_sticky(tid_heavy, "tensorfold-dsv41-halo1");
+    router.set_sticky(tid_heavy, "tensorfold-dsv41-halo1", 0);
     let mut heavy_signals = TrajectorySignals::default();
     heavy_signals.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
         suggested_role: Some(FleetRole::Agent),
@@ -1117,6 +1143,7 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
     });
     let heavy = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid_heavy),
@@ -1161,6 +1188,7 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
     let tid = Uuid::new_v4();
     let idle = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1182,6 +1210,7 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
     let busy_target = router
         .resolve_with_load(
             &RouteRequest {
+                is_default_model: None,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(tid),
@@ -1208,6 +1237,7 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
     // that no turn ever queues behind the single-lane spark engine.
     let recovered = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1236,6 +1266,7 @@ fn not_accomplished_streak_escalates_effort_and_tier() {
     signals1.not_accomplished_streak = 1;
     let r1 = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid1),
@@ -1261,6 +1292,7 @@ fn not_accomplished_streak_escalates_effort_and_tier() {
     signals2.not_accomplished_streak = 2;
     let r2 = router
         .resolve(&RouteRequest {
+            is_default_model: None,
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid2),

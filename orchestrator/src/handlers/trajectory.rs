@@ -33,11 +33,23 @@ pub(crate) async fn begin_and_persist_request(
     user_content: &str,
     request_metadata: Option<Value>,
 ) -> (Option<TrajectoryContext>, Option<Uuid>) {
+    begin_and_persist_request_with_tool_flag(state, session_id, repo, user_content, request_metadata, false)
+        .await
+}
+
+pub(crate) async fn begin_and_persist_request_with_tool_flag(
+    state: &Arc<AppState>,
+    session_id: Option<&str>,
+    repo: &str,
+    user_content: &str,
+    request_metadata: Option<Value>,
+    is_tool_follow_up: bool,
+) -> (Option<TrajectoryContext>, Option<Uuid>) {
     let Some(session_id) = session_id else {
         return (None, None);
     };
 
-    let trajectory = begin_trajectory_for_request(state, session_id).await;
+    let trajectory = begin_trajectory_for_request(state, session_id, is_tool_follow_up).await;
     let request_event_id = persist_request_event(
         state,
         session_id,
