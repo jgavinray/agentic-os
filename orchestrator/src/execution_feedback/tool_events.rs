@@ -8,17 +8,31 @@ use crate::execution_feedback_parsing::{first_number_before, infer_success, Capt
 use crate::execution_feedback_payloads::{
     compile_error_count, compile_result_payload_with_fingerprint,
     lint_result_payload_with_fingerprint, normalize_validation_payload,
-    test_result_payload_with_fingerprint, tool_result_payload_with_fingerprint, warning_count,
+    patch_result_payload, test_result_payload_with_fingerprint,
+    tool_result_payload_with_fingerprint, warning_count,
 };
 use crate::execution_feedback_validators::{
     classify_validator, validator_type_str, ValidationKind, ValidatorSpec,
 };
+use crate::tool_mediation_classification::capability_for_tool_name;
+use crate::tool_mediation_types::ToolCapability;
 
 pub(crate) struct ToolEventDerivation {
     pub(crate) tool_kind: ExecutionEventKind,
     pub(crate) tool_success: bool,
     pub(crate) tool_fingerprint: Option<FailureFingerprint>,
     pub(crate) validator_event: Option<ValidatorEventDerivation>,
+    /// Set when the tool is a file-edit capability (edit/write/apply_patch/
+    /// str_replace_editor) and it succeeded: a linked `patch_result` event so
+    /// the trajectory success branch (`has_successful_patch_with_latest_validation`)
+    /// can see a patch was applied.
+    pub(crate) patch_event: Option<PatchEventDerivation>,
+}
+
+pub(crate) struct PatchEventDerivation {
+    pub(crate) kind: ExecutionEventKind,
+    pub(crate) payload: serde_json::Value,
+    pub(crate) success: bool,
 }
 
 pub(crate) struct ValidatorEventDerivation {
@@ -32,12 +46,32 @@ pub(crate) fn derive_tool_event(result: &CapturedToolResult) -> ToolEventDerivat
     let tool_fingerprint = (!tool_success).then(|| fingerprint(&result.content));
     let validator_event = classify_validator(&result.tool_name, &result.content)
         .map(|spec| derive_validator_event(result, &spec, tool_fingerprint.as_ref()));
+    let patch_event = (tool_success && is_file_edit_tool(&result.tool_name))
+        .then(|| derive_patch_event(result));
 
     ToolEventDerivation {
         tool_kind: ExecutionEventKind::ToolResult,
         tool_success,
         tool_fingerprint,
         validator_event,
+        patch_event,
+    }
+}
+
+fn is_file_edit_tool(tool_name: &str) -> bool {
+    capability_for_tool_name(tool_name) == ToolCapability::FileEdit
+}
+
+fn derive_patch_event(result: &CapturedToolResult) -> PatchEventDerivation {
+    // files_touched is informational for the trajectory success branch, which
+    // only reads patch_applied/patch_reverted. The captured tool result does
+    // not reliably carry the edited file path, so leave it empty rather than
+    // mislabel the tool name as a file.
+    let _ = result;
+    PatchEventDerivation {
+        kind: ExecutionEventKind::PatchResult,
+        payload: patch_result_payload(vec![], "applied", vec![]),
+        success: true,
     }
 }
 
