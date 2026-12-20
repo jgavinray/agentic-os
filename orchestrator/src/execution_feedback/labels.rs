@@ -4,7 +4,7 @@ use crate::execution_feedback_fingerprints::signature_category_from_signature;
 use crate::execution_feedback_validators::classify_validator;
 
 pub fn bounded_validator_label(name: &str) -> &'static str {
-    classify_validator(name, "")
+    classify_validator(name, "", "")
         .map(|spec| spec.validator)
         .unwrap_or("other")
 }

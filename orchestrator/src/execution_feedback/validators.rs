@@ -46,27 +46,33 @@ pub struct ValidatorSpec {
     pub kind: ValidationKind,
 }
 
-pub fn classify_validator(tool_name: &str, content: &str) -> Option<ValidatorSpec> {
+pub fn classify_validator(tool_name: &str, command: &str, content: &str) -> Option<ValidatorSpec> {
     // Validator names are intentionally bounded for metrics cardinality. Match
     // by substring because tool names often arrive as full shell commands.
+    // `command` carries the shell command for generic wrappers (e.g. `bash`),
+    // so `cargo test` inside a bash call is still recognized.
     let name = tool_name.to_ascii_lowercase();
+    let command = command.to_ascii_lowercase();
     let body = content.to_ascii_lowercase();
-    if name.contains("pytest") {
+    // Match against the tool name OR the shell command it runs, so a generic
+    // `bash` wrapper running `cargo test` is still classified as validation.
+    let matches = |needle: &str| name.contains(needle) || command.contains(needle);
+    if matches("pytest") {
         return Some(ValidatorSpec {
             validator: "pytest",
             kind: ValidationKind::Test,
         });
     }
-    if name.contains("npm test") || name == "npm-test" || name.contains("jest") {
+    if matches("npm test") || name == "npm-test" || matches("jest") {
         return Some(ValidatorSpec {
             validator: "npm test",
             kind: ValidationKind::Test,
         });
     }
-    if name.contains("cargo") {
-        let kind = if name.contains("test") || body.contains("test result:") {
+    if matches("cargo") {
+        let kind = if matches("test") || body.contains("test result:") {
             ValidationKind::Test
-        } else if name.contains("clippy") {
+        } else if matches("clippy") {
             ValidationKind::Lint
         } else {
             ValidationKind::Compile
@@ -76,37 +82,37 @@ pub fn classify_validator(tool_name: &str, content: &str) -> Option<ValidatorSpe
             kind,
         });
     }
-    if name.contains("eslint") {
+    if matches("eslint") {
         return Some(ValidatorSpec {
             validator: "eslint",
             kind: ValidationKind::Lint,
         });
     }
-    if name.contains("tsc") {
+    if matches("tsc") {
         return Some(ValidatorSpec {
             validator: "tsc",
             kind: ValidationKind::TypeCheck,
         });
     }
-    if name.contains("mypy") {
+    if matches("mypy") {
         return Some(ValidatorSpec {
             validator: "mypy",
             kind: ValidationKind::TypeCheck,
         });
     }
-    if name.contains("ruff") {
+    if matches("ruff") {
         return Some(ValidatorSpec {
             validator: "ruff",
             kind: ValidationKind::Lint,
         });
     }
-    if name.contains("terraform") {
+    if matches("terraform") {
         return Some(ValidatorSpec {
             validator: "terraform",
             kind: ValidationKind::Schema,
         });
     }
-    if name.contains("kubectl") {
+    if matches("kubectl") {
         return Some(ValidatorSpec {
             validator: "kubectl",
             kind: ValidationKind::Schema,

@@ -72,6 +72,7 @@ pub fn events_for_validation_report(
 
     let tool_result = CapturedToolResult {
         tool_name: report.validator_name.clone(),
+        command: String::new(),
         content: content.to_string(),
         exit_code: report
             .exit_code
@@ -82,7 +83,7 @@ pub fn events_for_validation_report(
     };
 
     let spec = explicit_validator_spec(report.validator_type.as_deref())
-        .or_else(|| classify_validator(&report.validator_name, content));
+        .or_else(|| classify_validator(&report.validator_name, "", content));
 
     // If the validator maps to a known tool, reuse the stream parser path so
     // Path A and Path B produce equivalent event chains.

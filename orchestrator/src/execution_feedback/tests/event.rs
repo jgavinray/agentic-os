@@ -65,6 +65,7 @@ fn event_type_examples_write_and_retrieve_intact() {
             true,
             tool_result_payload(&CapturedToolResult {
                 tool_name: "cargo".to_string(),
+                command: String::new(),
                 content: String::new(),
                 exit_code: 0,
                 duration_ms: 1,
