@@ -10,6 +10,7 @@ use crate::state::{AppState, AppendEventRequest};
 pub(crate) async fn begin_trajectory_for_request(
     state: &AppState,
     session_id: &str,
+    is_tool_follow_up: bool,
 ) -> crate::trajectory::TrajectoryContext {
     if let Ok(Some(latest)) = db::latest_trajectory_event_for_session(&state.pool, session_id).await
     {
@@ -26,12 +27,27 @@ pub(crate) async fn begin_trajectory_for_request(
                     .signed_duration_since(latest.created_at)
                     .num_seconds()
                     .max(0) as u64;
-                let reason = if idle_for > state.trajectory_idle_timeout_sec {
-                    crate::trajectory::BoundaryReason::IdleTimeout
+                if idle_for > state.trajectory_idle_timeout_sec {
+                    spawn_trajectory_result_emit(
+                        state,
+                        trajectory_id,
+                        crate::trajectory::BoundaryReason::IdleTimeout,
+                    );
+                } else if is_tool_follow_up {
+                    // Tool-loop follow-up within the idle window: continue the
+                    // open trajectory so a swarm agent's tool hops land in one
+                    // trajectory instead of shredding it per request.
+                    return crate::trajectory::TrajectoryContext {
+                        trajectory_id,
+                        attempt_index: latest.attempt_index.unwrap_or(1),
+                    };
                 } else {
-                    crate::trajectory::BoundaryReason::NewUserMessage
-                };
-                spawn_trajectory_result_emit(state, trajectory_id, reason);
+                    spawn_trajectory_result_emit(
+                        state,
+                        trajectory_id,
+                        crate::trajectory::BoundaryReason::NewUserMessage,
+                    );
+                }
             }
         }
     }

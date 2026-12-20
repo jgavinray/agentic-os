@@ -55,6 +55,32 @@ pub(crate) fn extract_user_content_openai(payload: &Value) -> String {
 /// (system prompt + first real user message). This keeps multi-turn tool loops
 /// sticky on one warm KV-cached backend while letting brand-new conversations
 /// under the same API key / namespace route fresh across the fleet.
+///
+/// True when the NEWEST turn of the request carries tool results — i.e. this
+/// request is a tool-loop follow-up, not a fresh user turn. Scans only the
+/// last message: any conversation that ever had a tool call would otherwise
+/// return true forever and never fire the NewUserMessage boundary.
+/// OpenAI: last message `role:"tool"`. Anthropic: last message is a user
+/// message whose content array contains a `tool_result` block.
+pub(crate) fn payload_has_tool_results(payload: &Value) -> bool {
+    let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    if last.get("role").and_then(Value::as_str) == Some("tool") {
+        return true;
+    }
+    last.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        })
+}
+
 pub(crate) fn conversation_sticky_key(payload: &Value) -> Option<uuid::Uuid> {
     use sha2::{Digest, Sha256};
 
@@ -217,7 +243,7 @@ pub(crate) async fn dispatch_non_streaming_raw(
 
 #[cfg(test)]
 mod tests {
-    use super::conversation_sticky_key;
+    use super::{conversation_sticky_key, payload_has_tool_results};
     use serde_json::json;
 
     #[test]
@@ -248,5 +274,41 @@ mod tests {
         let k_other = conversation_sticky_key(&conv_b).expect("other conv key");
         assert_eq!(k1, k2);
         assert_ne!(k1, k_other);
+    }
+
+    #[test]
+    fn payload_tool_result_detection() {
+        // OpenAI: newest message is a tool result -> follow-up
+        let openai_tool = json!({"messages": [
+            {"role": "user", "content": "edit it"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"}
+        ]});
+        assert!(payload_has_tool_results(&openai_tool));
+
+        // Anthropic: newest message is a user turn carrying a tool_result block
+        let anthropic_tool = json!({"messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+        ]});
+        assert!(payload_has_tool_results(&anthropic_tool));
+
+        // Fresh user turn -> not a follow-up
+        let fresh = json!({"messages": [
+            {"role": "user", "content": "hello"}
+        ]});
+        assert!(!payload_has_tool_results(&fresh));
+
+        // Regression: a conversation that had tool calls EARLIER but whose
+        // newest turn is a fresh user message must NOT count as a follow-up
+        // (else the NewUserMessage boundary never fires).
+        let stale_tools = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+            {"role": "assistant", "content": "All done."},
+            {"role": "user", "content": "new question entirely"}
+        ]});
+        assert!(!payload_has_tool_results(&stale_tools));
+
+        let no_messages = json!({"prompt": "hi"});
+        assert!(!payload_has_tool_results(&no_messages));
     }
 }
