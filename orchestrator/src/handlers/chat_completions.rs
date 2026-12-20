@@ -585,7 +585,7 @@ pub async fn chat_completions(
         (
             feedback_meta.estimated_prompt_tokens.unwrap_or(0) as f64,
             crate::fleet::FleetRole::parse(&feedback_meta.role)
-                .map(|r| crate::fleet::role_typical_output_tokens(&r))
+                .map(|r| state.fleet.config().role_output_cap(&r))
                 .unwrap_or(0) as f64,
         ),
     );

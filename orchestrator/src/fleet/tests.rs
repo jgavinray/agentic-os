@@ -133,6 +133,7 @@ fn sample_soe_fleet() -> FleetConfig {
             min_role: Some(FleetRole::Heavy),
             min_effort: Some(ReasoningEffort::High),
         }],
+        role_output_caps: std::collections::HashMap::new(),
     }
 }
 
@@ -225,6 +226,7 @@ fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
         backends: vec![warm.clone(), cold.clone()],
         default_prefix_mode: Some(PrefixMode::Strict),
         risk_profiles: vec![],
+        role_output_caps: std::collections::HashMap::new(),
     };
     let router = FleetRouter::new(cfg, PrefixMode::Strict);
     let tid = Uuid::new_v4();
@@ -461,6 +463,7 @@ fn kv_guard_spills_over_or_rejects_oversized_prompt() {
         default_prefix_mode: Some(PrefixMode::Strict),
         backends: vec![sample_soe_fleet().backends[1].clone()],
         risk_profiles: vec![],
+        role_output_caps: std::collections::HashMap::new(),
     };
     tiny_fleet.backends[0].kv_pool_tokens = Some(400);
     tiny_fleet.backends[0].max_prompt_pool_fraction = Some(0.25);
@@ -1256,6 +1259,24 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
         .unwrap()
         .unwrap();
     assert_eq!(heavy.backend.id, "tensorfold-glm53");
+}
+
+#[test]
+fn role_output_caps_default_and_fleet_json_override() {
+    // Defaults when fleet.json declares none (review item 2: no unmeasured
+    // constant baked in — the defaults are visible and overridable).
+    let cfg = sample_soe_fleet();
+    assert_eq!(cfg.role_output_cap(&FleetRole::Fast), 512);
+    assert_eq!(cfg.role_output_cap(&FleetRole::Heavy), 8_192);
+
+    // fleet.json override wins.
+    let mut overridden = sample_soe_fleet();
+    overridden
+        .role_output_caps
+        .insert("heavy".to_string(), 16_384);
+    assert_eq!(overridden.role_output_cap(&FleetRole::Heavy), 16_384);
+    // Other roles keep their defaults.
+    assert_eq!(overridden.role_output_cap(&FleetRole::Coder), 4_096);
 }
 
 #[test]

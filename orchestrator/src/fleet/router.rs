@@ -101,20 +101,6 @@ impl LoadSnapshot {
 /// Overridable via `FLEET_DEFAULT_DECODE_RATE`.
 pub const DEFAULT_DECODE_RATE: f64 = 60.0;
 
-/// Role-typical expected output (tokens) when the request carries no
-/// `max_tokens`: caps the decode half of the time estimate so a Fast one-liner
-/// does not look like a 32k-token Heavy generation (external review item 2).
-pub fn role_typical_output_tokens(role: &FleetRole) -> usize {
-    match role {
-        FleetRole::Fast => 512,
-        FleetRole::Subagent => 2_048,
-        FleetRole::Coder => 4_096,
-        FleetRole::Agent => 8_192,
-        FleetRole::Critic => 2_048,
-        FleetRole::Heavy => 8_192,
-    }
-}
-
 /// Typical cold-prefill rate until learned (tokens/sec) — conservative for
 /// single-GPU local backends. Overridable via `FLEET_DEFAULT_PREFILL_RATE`.
 pub const DEFAULT_PREFILL_RATE: f64 = 2000.0;
@@ -261,6 +247,11 @@ impl FleetRouter {
             circuits: Arc::new(RwLock::new(HashMap::new())),
             tuning: FleetTuning::from_env(),
         }
+    }
+
+    /// Fleet config (backends, role output caps, risk profiles).
+    pub fn config(&self) -> &FleetConfig {
+        &self.config
     }
 
     pub fn is_empty(&self) -> bool {
@@ -452,7 +443,7 @@ impl FleetRouter {
             // queue costs more than re-prefilling elsewhere.
             let expected_output = req
                 .expected_output_tokens
-                .unwrap_or(role_typical_output_tokens(&escalation.role));
+                .unwrap_or(self.config.role_output_cap(&escalation.role));
             let selected = *pool
                 .iter()
                 .min_by(|a, b| {

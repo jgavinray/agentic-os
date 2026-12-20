@@ -408,9 +408,40 @@ pub struct FleetConfig {
     pub backends: Vec<BackendConfig>,
     #[serde(default)]
     pub risk_profiles: Vec<RiskProfile>,
+    /// Typical expected output (tokens) per role when a request carries no
+    /// `max_tokens`. Caps the decode half of the time-based routing score so
+    /// a Fast one-liner does not look like a 32k-token Heavy generation
+    /// (external review item 2). Configurable via fleet.json; defaults to
+    /// DEFAULT_ROLE_OUTPUT_CAPS.
+    #[serde(default)]
+    pub role_output_caps: std::collections::HashMap<String, usize>,
 }
 
+/// Default role output caps (tokens) when fleet.json declares none.
+pub const DEFAULT_ROLE_OUTPUT_CAPS: &[(&str, usize)] = &[
+    ("fast", 512),
+    ("subagent", 2_048),
+    ("coder", 4_096),
+    ("agent", 8_192),
+    ("critic", 2_048),
+    ("heavy", 8_192),
+];
+
 impl FleetConfig {
+    /// Typical expected output tokens for a role, from fleet.json when
+    /// declared, else DEFAULT_ROLE_OUTPUT_CAPS.
+    pub fn role_output_cap(&self, role: &FleetRole) -> usize {
+        let key = role.as_str();
+        if let Some(cap) = self.role_output_caps.get(key) {
+            return *cap;
+        }
+        DEFAULT_ROLE_OUTPUT_CAPS
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .unwrap_or(2_048)
+    }
+
     pub fn from_json_str(raw: &str) -> Result<Self, anyhow::Error> {
         let cfg: Self = serde_json::from_str(raw)?;
         Ok(cfg)
