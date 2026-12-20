@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 
 pub const PRE_ROUTE_QUESTIONS_VERSION: &str = "pre_route_v2";
 pub const POST_TURN_QUESTIONS_VERSION: &str = "post_turn_v3";
-pub const TRAJECTORY_REVIEW_QUESTIONS_VERSION: &str = "trajectory_review_v1";
+pub const TRAJECTORY_REVIEW_QUESTIONS_VERSION: &str = "trajectory_review_v2";
 pub const TOOL_RESULT_QUESTIONS_VERSION: &str = "tool_result_v1";
 
 pub const NOUL_YES_THRESHOLD: f64 = 0.70;
@@ -164,13 +164,13 @@ pub fn tool_result_questions() -> Value {
 
 /// Whole-trajectory review questions (L2.1 / arXiv L3): one independent-context
 /// judgment per completed trajectory, not per turn. The reviewer sees the
-/// original request, the bounded work evidence, and the final status — with
-/// no access to the per-turn judge's verdicts (independence).
+/// original request and the bounded work evidence — with no access to the
+/// per-turn judge's verdicts or the judge-derived final status (independence).
 pub fn trajectory_review_questions() -> Value {
     json!({
         "task_accomplished": {
             "type": "choice",
-            "instructions": "Did the trajectory as a whole accomplish the original request `original_request`, judging only from the work evidence and final status?",
+            "instructions": "Did the trajectory as a whole accomplish the original request `original_request`, judging only from the work evidence?",
             "criteria": {
                 "accomplished": "The final state satisfies the original request; the evidence supports that the goal was reached",
                 "partially_accomplished": "Some progress toward the goal but the request is not fully satisfied",
@@ -179,7 +179,7 @@ pub fn trajectory_review_questions() -> Value {
         },
         "evidence_quality": {
             "type": "choice",
-            "instructions": "How strong is the evidence in `work_evidence` and `final_status` for the verdict above?",
+            "instructions": "How strong is the evidence in `work_evidence` for the verdict above?",
             "criteria": {
                 "verified": "The evidence includes validation, test, or tool output that directly confirms the final state",
                 "asserted": "The evidence is the assistant's own claims without independent confirmation",

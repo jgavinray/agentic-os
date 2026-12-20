@@ -149,8 +149,6 @@ pub struct TrajectoryReviewContext {
     pub user_messages: Vec<String>,
     pub assistant_responses: Vec<String>,
     pub tool_outputs: Vec<String>,
-    pub final_status: String,
-    pub success: bool,
     pub total_tool_calls: i64,
     pub total_validations: i64,
     pub models_used: Vec<String>,
