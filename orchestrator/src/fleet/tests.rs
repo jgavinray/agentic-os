@@ -1223,3 +1223,64 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
         .unwrap();
     assert_ne!(recovered.backend.id, "tensorfold-glm53");
 }
+
+#[test]
+fn not_accomplished_streak_escalates_effort_and_tier() {
+    let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "fix the failing test"}]});
+
+    // Streak of 1: effort bump, no tier change.
+    let tid1 = Uuid::new_v4();
+    let mut signals1 = TrajectorySignals::default();
+    signals1.not_accomplished_streak = 1;
+    let r1 = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid1),
+            user_content: "fix the failing test",
+            intent: None,
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &signals1,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        r1.escalation.reason.contains("not_accomplished_streak_effort_bump"),
+        "streak=1 reason was {}",
+        r1.escalation.reason
+    );
+
+    // Streak of 2: tier escalation + sticky break + High effort.
+    let tid2 = Uuid::new_v4();
+    let mut signals2 = TrajectorySignals::default();
+    signals2.not_accomplished_streak = 2;
+    let r2 = router
+        .resolve(&RouteRequest {
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid2),
+            user_content: "fix the failing test",
+            intent: None,
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &signals2,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        r2.escalation
+            .reason
+            .contains("not_accomplished_streak_tier_escalation"),
+        "streak=2 reason was {}",
+        r2.escalation.reason
+    );
+    assert!(r2.escalation.break_sticky_affinity);
+    assert_eq!(r2.escalation.effort, ReasoningEffort::High);
+}
