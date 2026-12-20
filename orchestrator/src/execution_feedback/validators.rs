@@ -54,9 +54,15 @@ pub fn classify_validator(tool_name: &str, command: &str, content: &str) -> Opti
     let name = tool_name.to_ascii_lowercase();
     let command = command.to_ascii_lowercase();
     let body = content.to_ascii_lowercase();
-    // Match against the tool name OR the shell command it runs, so a generic
-    // `bash` wrapper running `cargo test` is still classified as validation.
-    let matches = |needle: &str| name.contains(needle) || command.contains(needle);
+    // Tool names match by substring (names often arrive as full commands).
+    // The command side matches only on the LEADING subcommand: `cat
+    // Cargo.toml` must not classify as a cargo build, or any post-edit `cat`
+    // of a validator config would emit a spurious successful validation.
+    let name_matches = |needle: &str| name.contains(needle);
+    let command_starts = |binary: &str| {
+        command == binary || command.starts_with(&format!("{binary} "))
+    };
+    let matches = |needle: &str| name_matches(needle) || command_starts(needle);
     if matches("pytest") {
         return Some(ValidatorSpec {
             validator: "pytest",
@@ -70,17 +76,27 @@ pub fn classify_validator(tool_name: &str, command: &str, content: &str) -> Opti
         });
     }
     if matches("cargo") {
-        let kind = if matches("test") || body.contains("test result:") {
-            ValidationKind::Test
-        } else if matches("clippy") {
-            ValidationKind::Lint
-        } else {
-            ValidationKind::Compile
-        };
-        return Some(ValidatorSpec {
-            validator: "cargo",
-            kind,
-        });
+        // On the command side only build/test/lint/check subcommands are
+        // validation; `cargo install` or `cargo publish` are not (same rule
+        // as tool_mediation/shell.rs::is_shell_validation).
+        let cargo_command_is_validation = command_starts("cargo test")
+            || command_starts("cargo build")
+            || command_starts("cargo check")
+            || command_starts("cargo clippy")
+            || command_starts("cargo fmt");
+        if name_matches("cargo") || cargo_command_is_validation {
+            let kind = if matches("test") || body.contains("test result:") {
+                ValidationKind::Test
+            } else if matches("clippy") {
+                ValidationKind::Lint
+            } else {
+                ValidationKind::Compile
+            };
+            return Some(ValidatorSpec {
+                validator: "cargo",
+                kind,
+            });
+        }
     }
     if matches("eslint") {
         return Some(ValidatorSpec {

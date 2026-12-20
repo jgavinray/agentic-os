@@ -160,6 +160,17 @@ fn openai_tool_call_id_resolves_name_and_collects_trailing_run() {
 }
 
 #[test]
+fn cat_mentioning_validator_does_not_classify() {
+    // `cat Cargo.toml` merely mentions cargo; it must not emit a
+    // compile_result, or any post-edit `cat` of a validator config would
+    // count as a successful validation.
+    assert!(classify_validator("bash", "cat Cargo.toml", "").is_none());
+    assert!(classify_validator("bash", "cat tsconfig.json", "").is_none());
+    assert!(classify_validator("bash", "grep -rn pytest .", "").is_none());
+    assert!(classify_validator("bash", "cargo install ripgrep", "").is_none());
+}
+
+#[test]
 fn bash_command_classifies_as_validator() {
     let request = json!({
         "messages": [
