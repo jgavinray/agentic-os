@@ -99,12 +99,13 @@ pub(crate) async fn persist_stream_completion(completion: StreamCompletionPersis
     };
     // Tool results live in the incoming request's messages (role=tool /
     // type=tool_result), never in the SSE response, which only carries
-    // tool_calls deltas. Prefer the request body; fall back to the SSE scan.
+    // tool_calls deltas. Scan only the newest turn to avoid re-inserting
+    // prior tool_results as new events on every turn (O(N²) growth).
     let tool_results = completion
         .capture
         .parsed_request_body
         .as_ref()
-        .map(crate::execution_feedback::tool_results_from_value)
+        .map(crate::execution_feedback::tool_results_from_request)
         .filter(|results| !results.is_empty())
         .unwrap_or_else(|| crate::execution_feedback::tool_results_from_sse(&raw));
     if let (Some(session_id), Some(trajectory)) =

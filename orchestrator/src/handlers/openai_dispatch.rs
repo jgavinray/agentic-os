@@ -60,10 +60,9 @@ pub(crate) async fn handle_openai_non_streaming(
                 .collect();
             // Tool results live in the incoming request's messages (role=tool),
             // never in the upstream response, which only carries tool_calls.
-            let tool_results = crate::execution_feedback::tool_results_from_value(&req)
-                .is_empty()
-                .then(|| crate::execution_feedback::tool_results_from_value(&val))
-                .unwrap_or_else(|| crate::execution_feedback::tool_results_from_value(&req));
+            // Scan only the newest turn to avoid re-inserting prior tool_results
+            // as new events on every turn (O(N²) growth).
+            let tool_results = crate::execution_feedback::tool_results_from_request(&req);
 
             if let (Some(session_id), Some(trajectory)) = (session_id.as_deref(), trajectory) {
                 persist_openai_trajectory_response(
