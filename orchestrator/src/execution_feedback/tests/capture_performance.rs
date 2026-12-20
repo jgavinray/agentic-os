@@ -4,6 +4,7 @@ use super::*;
 fn execution_capture_p99_under_one_ms() {
     let result = CapturedToolResult {
         tool_name: "cargo".to_string(),
+        command: String::new(),
         content: "error[E0308]: mismatched types\nexit code 101".to_string(),
         exit_code: 101,
         duration_ms: 10,
@@ -42,6 +43,7 @@ fn mixed_event_load_test_builds_1000_under_five_seconds() {
             } else {
                 "tsc".to_string()
             },
+            command: String::new(),
             content: if idx % 2 == 0 {
                 "2 passed, 0 failed".to_string()
             } else {

@@ -44,7 +44,7 @@ pub(crate) struct ValidatorEventDerivation {
 pub(crate) fn derive_tool_event(result: &CapturedToolResult) -> ToolEventDerivation {
     let tool_success = infer_success(result.exit_code, &result.content);
     let tool_fingerprint = (!tool_success).then(|| fingerprint(&result.content));
-    let validator_event = classify_validator(&result.tool_name, &result.content)
+    let validator_event = classify_validator(&result.tool_name, &result.command, &result.content)
         .map(|spec| derive_validator_event(result, &spec, tool_fingerprint.as_ref()));
     let patch_event = (tool_success && is_file_edit_tool(&result.tool_name))
         .then(|| derive_patch_event(result));
