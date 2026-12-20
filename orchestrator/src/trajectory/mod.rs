@@ -187,4 +187,78 @@ mod tests {
         );
         assert_eq!(reverted.final_status, FinalStatus::Reverted);
     }
+
+    fn judgment_event(payload: Value) -> AgentEvent {
+        let mut e = event(EventRole::Judgment, 1, payload, true);
+        e.event_type = "typesafe_post_turn_judgment".to_string();
+        e
+    }
+
+    #[test]
+    fn trailing_accomplished_judgment_marks_completed() {
+        // L0.2: judge said accomplished -> Completed even though the boundary
+        // was a new user message and no patch+validation chain exists.
+        let tid = Uuid::new_v4();
+        let summary = summarize_trajectory(
+            tid,
+            &[
+                event(EventRole::ModelResponse, 1, json!({}), true),
+                judgment_event(json!({"request_accomplished": "accomplished"})),
+            ],
+            Some(BoundaryReason::NewUserMessage),
+        );
+        assert_eq!(summary.final_status, FinalStatus::Completed);
+        assert!(summary.success);
+    }
+
+    #[test]
+    fn trailing_not_accomplished_judgment_does_not_complete() {
+        let tid = Uuid::new_v4();
+        let summary = summarize_trajectory(
+            tid,
+            &[
+                event(EventRole::ModelResponse, 1, json!({}), true),
+                judgment_event(json!({"request_accomplished": "not_accomplished"})),
+            ],
+            Some(BoundaryReason::NewUserMessage),
+        );
+        assert_eq!(summary.final_status, FinalStatus::Abandoned);
+        assert!(!summary.success);
+    }
+
+    #[test]
+    fn non_trailing_accomplished_judgment_does_not_complete() {
+        // A later not_accomplished verdict overrides an earlier accomplished
+        // one: only the trailing judgment gates completion.
+        let tid = Uuid::new_v4();
+        let summary = summarize_trajectory(
+            tid,
+            &[
+                judgment_event(json!({"request_accomplished": "accomplished"})),
+                event(EventRole::ModelResponse, 2, json!({}), true),
+                judgment_event(json!({"request_accomplished": "not_accomplished"})),
+            ],
+            Some(BoundaryReason::IdleTimeout),
+        );
+        assert_eq!(summary.final_status, FinalStatus::Unresolved);
+        assert!(!summary.success);
+    }
+
+    #[test]
+    fn succeeded_beats_completed() {
+        // Patch+validation evidence is the stronger gate; it wins even when
+        // the trailing judgment also says accomplished.
+        let tid = Uuid::new_v4();
+        let summary = summarize_trajectory(
+            tid,
+            &[
+                event(EventRole::Patch, 1, json!({"patch_applied": true}), true),
+                event(EventRole::Validation, 1, json!({"pass": true}), true),
+                judgment_event(json!({"request_accomplished": "accomplished"})),
+            ],
+            Some(BoundaryReason::NewUserMessage),
+        );
+        assert_eq!(summary.final_status, FinalStatus::Succeeded);
+        assert!(summary.success);
+    }
 }

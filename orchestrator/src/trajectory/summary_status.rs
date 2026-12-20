@@ -12,10 +12,27 @@ pub fn derive_status(
     if has_successful_patch_with_latest_validation(events) {
         return FinalStatus::Succeeded;
     }
+    if trailing_judgment_accomplished(events) {
+        return FinalStatus::Completed;
+    }
     match boundary_reason {
         Some(BoundaryReason::NewUserMessage) => FinalStatus::Abandoned,
         Some(BoundaryReason::IdleTimeout) | None => FinalStatus::Unresolved,
     }
+}
+
+/// L0.2 completion gate: the trailing post-turn judgment said `accomplished`.
+/// Judge-gated (weaker than the patch+validation chain) but built from a
+/// signal that already exists.
+fn trailing_judgment_accomplished(events: &[AgentEvent]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find(|event| event.event_type == "typesafe_post_turn_judgment")
+        .map(|event| {
+            event_payload(event).get("request_accomplished").and_then(|v| v.as_str()) == Some("accomplished")
+        })
+        .unwrap_or(false)
 }
 
 fn has_reverted_patch(events: &[AgentEvent]) -> bool {

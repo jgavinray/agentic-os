@@ -74,6 +74,10 @@ impl EventRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinalStatus {
     Succeeded,
+    /// Judge-gated completion (L0.2): the trailing post-turn judgment said
+    /// `accomplished`, but no patch+validation evidence chain exists. Weaker
+    /// than Succeeded; both mean the work was delivered.
+    Completed,
     Abandoned,
     Unresolved,
     Reverted,
@@ -83,6 +87,7 @@ impl FinalStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Succeeded => "succeeded",
+            Self::Completed => "completed",
             Self::Abandoned => "abandoned",
             Self::Unresolved => "unresolved",
             Self::Reverted => "reverted",

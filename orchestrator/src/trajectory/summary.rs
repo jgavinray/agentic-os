@@ -132,7 +132,7 @@ pub fn summarize_trajectory(
     TrajectoryResultSummary {
         trajectory_id,
         final_status,
-        success: final_status == FinalStatus::Succeeded,
+        success: matches!(final_status, FinalStatus::Succeeded | FinalStatus::Completed),
         retry_count: i64::from(max_attempt.saturating_sub(1)),
         total_model_calls: model_calls,
         total_tool_calls: tool_calls,
