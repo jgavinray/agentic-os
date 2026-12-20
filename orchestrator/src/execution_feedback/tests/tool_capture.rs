@@ -80,3 +80,58 @@ fn unrecognized_tool_only_emits_generic_tool_result() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, EVENT_TYPE_TOOL_RESULT);
 }
+
+#[test]
+fn successful_file_edit_emits_linked_patch_result() {
+    let result = CapturedToolResult {
+        tool_name: "edit".to_string(),
+        content: "File edited successfully".to_string(),
+        exit_code: 0,
+        duration_ms: 5,
+        stdout_summary: "File edited successfully".to_string(),
+        stderr_summary: String::new(),
+    };
+    let events = events_for_tool_result(&ctx(), &result);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event_type, EVENT_TYPE_TOOL_RESULT);
+    let patch = &events[1];
+    assert_eq!(patch.event_type, "patch_result");
+    assert_eq!(patch.metadata["payload"]["patch_applied"], true);
+    assert_eq!(patch.metadata["payload"]["patch_reverted"], false);
+    // Linked to the tool result via parent_event_id.
+    assert_eq!(
+        patch.parent_event_id,
+        Some(Uuid::parse_str(&events[0].id).unwrap())
+    );
+}
+
+#[test]
+fn failed_file_edit_emits_no_patch_result() {
+    let result = CapturedToolResult {
+        tool_name: "write_file".to_string(),
+        content: "Permission denied".to_string(),
+        exit_code: 1,
+        duration_ms: 5,
+        stdout_summary: String::new(),
+        stderr_summary: "Permission denied".to_string(),
+    };
+    let events = events_for_tool_result(&ctx(), &result);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, EVENT_TYPE_TOOL_RESULT);
+    assert!(!events.iter().any(|e| e.event_type == "patch_result"));
+}
+
+#[test]
+fn non_edit_tool_emits_no_patch_result() {
+    let result = CapturedToolResult {
+        tool_name: "grep".to_string(),
+        content: "match found".to_string(),
+        exit_code: 0,
+        duration_ms: 1,
+        stdout_summary: "match found".to_string(),
+        stderr_summary: String::new(),
+    };
+    let events = events_for_tool_result(&ctx(), &result);
+    assert_eq!(events.len(), 1);
+    assert!(!events.iter().any(|e| e.event_type == "patch_result"));
+}

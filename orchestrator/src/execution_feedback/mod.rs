@@ -82,6 +82,19 @@ pub fn events_for_tool_result(
         events.push(validation_event);
     }
 
+    if let Some(patch_event) = derivation.patch_event {
+        // A successful file-edit tool produces a linked patch_result event so
+        // the trajectory success branch can see a patch was applied.
+        let patch_ctx = ctx.child_of(Uuid::parse_str(&tool_event.id).unwrap());
+        let patch_event = build_execution_event(
+            &patch_ctx,
+            patch_event.kind,
+            patch_event.success,
+            patch_event.payload,
+        );
+        events.push(patch_event);
+    }
+
     events
 }
 
