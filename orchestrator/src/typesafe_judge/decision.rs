@@ -205,6 +205,35 @@ pub fn decide_pre_route(resp: &SystemOneResponse) -> PreRouteDecision {
     }
 }
 
+/// Whole-trajectory review verdict (L2.1 / arXiv L3).
+#[derive(Debug, Clone)]
+pub struct TrajectoryReviewDecision {
+    pub task_accomplished: Option<String>,
+    pub evidence_quality: Option<String>,
+    pub review_confidence: Option<f64>,
+    pub decision_taken: String,
+}
+
+pub fn decide_trajectory_review(resp: &SystemOneResponse) -> TrajectoryReviewDecision {
+    let task_accomplished =
+        choice_answer(resp, "task_accomplished").map(|(choice, _, _)| choice.to_string());
+    let evidence_quality =
+        choice_answer(resp, "evidence_quality").map(|(choice, _, _)| choice.to_string());
+    let review_confidence = noul_prob(resp, "review_confidence");
+    let decision_taken = if task_accomplished.is_some() {
+        "recorded_review"
+    } else {
+        "fallback_on_error"
+    }
+    .to_string();
+    TrajectoryReviewDecision {
+        task_accomplished,
+        evidence_quality,
+        review_confidence,
+        decision_taken,
+    }
+}
+
 pub fn decide_post_turn(resp: &SystemOneResponse) -> PostTurnDecision {
     let turn_outcome = choice_answer(resp, "turn_outcome").map(|(choice, _, _)| choice.to_string());
     let verification_passed = noul_prob(resp, "verification_passed");

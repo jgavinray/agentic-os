@@ -15,19 +15,22 @@ use crate::fleet::TrajectorySignals;
 use crate::startup::env as startup_env;
 
 pub use decision::{
-    decide_post_turn, decide_pre_route, noul_prob, JudgeEscalationSignals, PostTurnDecision,
-    PreRouteDecision, SystemOneAnswer, SystemOneResponse, SystemOneUsage,
+    decide_post_turn, decide_pre_route, decide_trajectory_review, noul_prob,
+    JudgeEscalationSignals, PostTurnDecision, PreRouteDecision, SystemOneAnswer,
+    SystemOneResponse, SystemOneUsage, TrajectoryReviewDecision,
 };
 pub use openjev_shadow::{OpenJevShadowClient, OpenJevShadowConfig, ShadowEvalContext};
 pub use questions::CHOICE_MIN_PROBABILITY;
 use questions::NOUL_YES_THRESHOLD;
 pub use questions::{
     post_turn_questions, pre_route_questions, questions_sha256, tool_result_questions,
-    POST_TURN_QUESTIONS_VERSION, PRE_ROUTE_QUESTIONS_VERSION, TOOL_RESULT_QUESTIONS_VERSION,
+    trajectory_review_questions, POST_TURN_QUESTIONS_VERSION, PRE_ROUTE_QUESTIONS_VERSION,
+    TOOL_RESULT_QUESTIONS_VERSION, TRAJECTORY_REVIEW_QUESTIONS_VERSION,
 };
 pub use state_builder::{
-    build_post_turn_state, build_pre_route_state, extract_reasoning_tail_from_sse,
-    extract_recent_tool_outputs, redact_secrets, should_invoke_pre_route,
+    build_post_turn_state, build_pre_route_state, build_trajectory_review_state,
+    extract_reasoning_tail_from_sse, extract_recent_tool_outputs, redact_secrets,
+    should_invoke_pre_route,
 };
 pub use store::{init, insert_best_effort, TypeSafeJudgmentRecord};
 
@@ -135,6 +138,23 @@ pub struct PostTurnContext<'a> {
     pub backend_id: &'a str,
     pub model: &'a str,
     pub escalated: bool,
+}
+
+/// Inputs for the whole-trajectory review (L2.1).
+pub struct TrajectoryReviewContext {
+    pub trajectory_id: Uuid,
+    pub session_id: Option<String>,
+    pub repo: String,
+    pub original_request: String,
+    pub user_messages: Vec<String>,
+    pub assistant_responses: Vec<String>,
+    pub tool_outputs: Vec<String>,
+    pub final_status: String,
+    pub success: bool,
+    pub total_tool_calls: i64,
+    pub total_validations: i64,
+    pub models_used: Vec<String>,
+    pub files_touched: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -418,6 +438,104 @@ impl TypeSafeJudge {
                     response_payload: err.response_payload,
                     http_status: err.http_status,
                     latency_ms: err.latency_ms,
+                    input_tokens: None,
+                    output_tokens: None,
+                    decision_taken: "fallback_on_error".to_string(),
+                    decision_metadata: None,
+                    error_message: Some(err.message.clone()),
+                };
+                insert_best_effort(capture_pool, record).await;
+                Err(anyhow::anyhow!(err.message))
+            }
+        }
+    }
+
+    /// Whole-trajectory review (L2.1 / arXiv L3): one independent-context
+    /// judgment per completed trajectory. The reviewer sees the original
+    /// request, bounded work evidence, and final status — never the per-turn
+    /// judge's verdicts. One critic to start (arXiv: one critic ≈ four).
+    pub async fn evaluate_trajectory_review(
+        &self,
+        capture_pool: Option<&Pool>,
+        ctx: TrajectoryReviewContext,
+    ) -> Result<TrajectoryReviewDecision, anyhow::Error> {
+        let state = build_trajectory_review_state(
+            &ctx.original_request,
+            &ctx.user_messages,
+            &ctx.assistant_responses,
+            &ctx.tool_outputs,
+            &ctx.final_status,
+            ctx.success,
+            ctx.total_tool_calls,
+            ctx.total_validations,
+            &ctx.models_used,
+            &ctx.files_touched,
+        );
+        let request_payload = json!({
+            "model": self.config.model,
+            "state": state,
+            "questions": trajectory_review_questions(),
+        });
+        let call = self
+            .call_systemone(
+                &request_payload,
+                Duration::from_millis(self.config.post_turn_timeout_ms),
+            )
+            .await;
+
+        match call {
+            Ok((status, latency_ms, raw_resp, parsed)) => {
+                let decision = decide_trajectory_review(&parsed);
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "trajectory_review".to_string(),
+                    provider: "typesafe".to_string(),
+                    exchange_id: None,
+                    attempt_id: None,
+                    trajectory_id: Some(ctx.trajectory_id),
+                    session_id: ctx.session_id.clone(),
+                    repo: Some(ctx.repo.clone()),
+                    endpoint: "trajectory_review".to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: None,
+                    questions_version: TRAJECTORY_REVIEW_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: questions_sha256(&trajectory_review_questions()),
+                    request_payload: request_payload.clone(),
+                    response_payload: Some(raw_resp),
+                    http_status: Some(status),
+                    latency_ms: latency_ms,
+                    input_tokens: Some(status),
+                    output_tokens: Some(latency_ms),
+                    decision_taken: decision.decision_taken.clone(),
+                    decision_metadata: Some(json!({
+                        "task_accomplished": decision.task_accomplished,
+                        "evidence_quality": decision.evidence_quality,
+                        "review_confidence": decision.review_confidence,
+                    })),
+                    error_message: None,
+                };
+                insert_best_effort(capture_pool, record).await;
+                Ok(decision)
+            }
+            Err(err) => {
+                let record = TypeSafeJudgmentRecord {
+                    judgment_id: Uuid::new_v4(),
+                    phase: "trajectory_review".to_string(),
+                    provider: "typesafe".to_string(),
+                    exchange_id: None,
+                    attempt_id: None,
+                    trajectory_id: Some(ctx.trajectory_id),
+                    session_id: ctx.session_id.clone(),
+                    repo: Some(ctx.repo.clone()),
+                    endpoint: "trajectory_review".to_string(),
+                    model_requested: self.config.model.clone(),
+                    model_resolved: None,
+                    questions_version: TRAJECTORY_REVIEW_QUESTIONS_VERSION.to_string(),
+                    questions_sha256: questions_sha256(&trajectory_review_questions()),
+                    request_payload: request_payload,
+                    response_payload: None,
+                    http_status: None,
+                    latency_ms: 0,
                     input_tokens: None,
                     output_tokens: None,
                     decision_taken: "fallback_on_error".to_string(),

@@ -27,6 +27,8 @@ pub async fn run_trajectory_idle_sweep(state: Arc<AppState>) {
                 state.qdrant_url.as_deref(),
                 trajectory_id,
                 Some(crate::trajectory::BoundaryReason::IdleTimeout),
+                state.typesafe_judge.as_deref(),
+                state.capture_pool.as_ref(),
             )
             .await
             {

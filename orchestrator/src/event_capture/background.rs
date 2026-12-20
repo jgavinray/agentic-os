@@ -59,6 +59,8 @@ pub(crate) fn spawn_trajectory_result_emit(
             state_bg.qdrant_url.as_deref(),
             trajectory_id,
             Some(reason),
+            state_bg.typesafe_judge.as_deref(),
+            state_bg.capture_pool.as_ref(),
         )
         .await
         {
