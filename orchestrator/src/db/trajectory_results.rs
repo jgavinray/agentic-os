@@ -10,6 +10,7 @@ pub async fn emit_trajectory_result_once(
     trajectory_id: Uuid,
     boundary_reason: Option<crate::trajectory::BoundaryReason>,
     judge: Option<&crate::typesafe_judge::TypeSafeJudge>,
+    background_work: &std::sync::Arc<tokio::sync::Semaphore>,
     capture_pool: Option<&deadpool_postgres::Pool>,
 ) -> Result<bool, anyhow::Error> {
     let events = crate::db_trajectory::get_trajectory(pool, trajectory_id).await?;
@@ -47,16 +48,18 @@ pub async fn emit_trajectory_result_once(
         }
     }
     if inserted {
-        spawn_trajectory_review(judge, capture_pool, trajectory_id, &first_event, &source_events, &summary);
+        spawn_trajectory_review(judge, background_work, capture_pool, trajectory_id, &first_event, &source_events, &summary);
     }
     Ok(inserted)
 }
 
 /// Fire-and-forget whole-trajectory review (L2.1 / arXiv L3): one
-/// independent-context judgment per completed trajectory. Runs inline in the
-/// caller's background task; the caller is already off the request path.
+/// independent-context judgment per completed trajectory. Bounded by the
+/// `background_work` semaphore (default 4) so an idle sweep over thousands
+/// of trajectories cannot fan out thousands of concurrent judge calls.
 fn spawn_trajectory_review(
     judge: Option<&crate::typesafe_judge::TypeSafeJudge>,
+    background_work: &std::sync::Arc<tokio::sync::Semaphore>,
     capture_pool: Option<&deadpool_postgres::Pool>,
     trajectory_id: Uuid,
     first_event: &AgentEvent,
@@ -66,6 +69,11 @@ fn spawn_trajectory_review(
     let Some(judge) = judge else {
         return;
     };
+    // Same repo/enable gate as the post-turn judge path: no reviews for repos
+    // outside TYPESAFE_REPO_ALLOWLIST, none when TYPESAFE_POST_TURN_ENABLED=false.
+    if !judge.post_turn_enabled(&first_event.repo) {
+        return;
+    }
     // Only review trajectories that claimed progress; idle-timeout empties
     // and single-message sessions carry no reviewable work.
     if summary.total_model_calls == 0 {
@@ -115,7 +123,15 @@ fn spawn_trajectory_review(
     };
     let judge = judge.clone();
     let capture_pool = capture_pool.cloned();
+    let gate = background_work.clone();
     tokio::spawn(async move {
+        let _permit = match gate.acquire_owned().await {
+            Ok(permit) => permit,
+            Err(e) => {
+                tracing::warn!("background work gate closed, skipping trajectory review: {e}");
+                return;
+            }
+        };
         match judge
             .evaluate_trajectory_review(capture_pool.as_ref(), ctx)
             .await

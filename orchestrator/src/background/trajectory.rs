@@ -28,6 +28,7 @@ pub async fn run_trajectory_idle_sweep(state: Arc<AppState>) {
                 trajectory_id,
                 Some(crate::trajectory::BoundaryReason::IdleTimeout),
                 state.typesafe_judge.as_deref(),
+                &state.background_work,
                 state.capture_pool.as_ref(),
             )
             .await
