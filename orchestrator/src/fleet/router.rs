@@ -29,13 +29,107 @@ struct CircuitState {
     open_until: Option<Instant>,
 }
 
-#[derive(Clone, Debug)]
+/// Time-based load snapshot for routing: queued work per backend in tokens
+/// (prefill, decode) plus each backend's learned speeds. Replaces raw
+/// in-flight request counts as the load signal (external review item 2).
+#[derive(Clone, Debug, Default)]
+pub struct LoadSnapshot {
+    /// Queued (prefill, decode) token pairs per backend id.
+    pub queued_tokens: HashMap<String, (f64, f64)>,
+    /// Learned prefill speed per backend id (tokens/sec).
+    pub prefill_rates: HashMap<String, f64>,
+    /// Learned decode speed per backend id (tokens/sec).
+    pub decode_rates: HashMap<String, f64>,
+}
+
+impl LoadSnapshot {
+    /// Estimated seconds until this backend starts serving a NEW request
+    /// (work queued ahead of it).
+    fn wait_seconds(&self, backend_id: &str, tuning: &FleetTuning) -> f64 {
+        let Some((q_prefill, q_decode)) = self.queued_tokens.get(backend_id) else {
+            return 0.0;
+        };
+        let prefill_rate = self
+            .prefill_rates
+            .get(backend_id)
+            .copied()
+            .unwrap_or(tuning.default_prefill_rate);
+        let decode_rate = self
+            .decode_rates
+            .get(backend_id)
+            .copied()
+            .unwrap_or(tuning.default_decode_rate);
+        q_prefill / prefill_rate.max(1.0) + q_decode / decode_rate.max(1.0)
+    }
+
+    /// Estimated seconds to serve this request once started.
+    fn cost_seconds(
+        &self,
+        backend_id: &str,
+        uncached_prompt_tokens: usize,
+        expected_output_tokens: usize,
+        tuning: &FleetTuning,
+    ) -> f64 {
+        let prefill_rate = self
+            .prefill_rates
+            .get(backend_id)
+            .copied()
+            .unwrap_or(tuning.default_prefill_rate);
+        let decode_rate = self
+            .decode_rates
+            .get(backend_id)
+            .copied()
+            .unwrap_or(tuning.default_decode_rate);
+        uncached_prompt_tokens as f64 / prefill_rate.max(1.0)
+            + expected_output_tokens as f64 / decode_rate.max(1.0)
+    }
+
+    /// Total score: wait + cost, in seconds (lower is better).
+    fn score_seconds(
+        &self,
+        backend_id: &str,
+        uncached_prompt_tokens: usize,
+        expected_output_tokens: usize,
+        tuning: &FleetTuning,
+    ) -> f64 {
+        self.wait_seconds(backend_id, tuning)
+            + self.cost_seconds(backend_id, uncached_prompt_tokens, expected_output_tokens, tuning)
+    }
+}
+
+/// Typical decode rate when a backend's own has not been learned (tokens/sec).
+/// Overridable via `FLEET_DEFAULT_DECODE_RATE`.
+pub const DEFAULT_DECODE_RATE: f64 = 60.0;
+
+/// Role-typical expected output (tokens) when the request carries no
+/// `max_tokens`: caps the decode half of the time estimate so a Fast one-liner
+/// does not look like a 32k-token Heavy generation (external review item 2).
+pub fn role_typical_output_tokens(role: &FleetRole) -> usize {
+    match role {
+        FleetRole::Fast => 512,
+        FleetRole::Subagent => 2_048,
+        FleetRole::Coder => 4_096,
+        FleetRole::Agent => 8_192,
+        FleetRole::Critic => 2_048,
+        FleetRole::Heavy => 8_192,
+    }
+}
+
+/// Typical cold-prefill rate until learned (tokens/sec) — conservative for
+/// single-GPU local backends. Overridable via `FLEET_DEFAULT_PREFILL_RATE`.
+pub const DEFAULT_PREFILL_RATE: f64 = 2000.0;
+
 pub struct RouteRequest<'a> {
     pub requested_model: Option<&'a str>,
     /// True when the requested model is the orchestrator's DEFAULT_MODEL
     /// (client omitted `model`) — such requests route by role instead of
     /// pinning to the default model's backend.
     pub is_default_model: Option<bool>,
+    /// Expected output tokens for this request: `max_tokens` from the payload
+    /// when present, else a role-typical cap. Used by time-based scoring.
+    pub expected_output_tokens: Option<usize>,
+    /// Time-based load snapshot (queued tokens + learned speeds).
+    pub load: LoadSnapshot,
     pub explicit_backend_id: Option<&'a str>,
     pub trajectory_id: Option<Uuid>,
     pub user_content: &'a str,
@@ -56,22 +150,60 @@ pub struct ResolvedTarget {
     pub selection_reason: String,
     pub escalation: EscalationDecision,
     pub estimated_prompt_tokens: usize,
+    /// Time-based score (seconds) of the winning backend: queued wait + this
+    /// request's prefill/decode cost (external review items 2+6).
+    pub score_seconds: Option<f64>,
+}
+
+/// Every suitable backend is at its concurrency cap (external review item 5).
+/// The caller should admit via a bounded queue or return 429 with Retry-After
+/// instead of piling onto a full backend.
+#[derive(Clone, Debug)]
+pub struct CapacityExhausted {
+    /// Backend ids that serve the requested role (all at capacity).
+    pub role_backends: Vec<String>,
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for CapacityExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "all role backends at capacity: {} (retry in {}s)",
+            self.role_backends.join(", "),
+            self.retry_after_secs
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
-pub struct KvGuardError {
-    pub backend_id: String,
-    pub estimated_prompt_tokens: usize,
-    pub max_safe_prompt_tokens: usize,
+pub enum KvGuardError {
+    /// Prompt exceeds the backend's safe KV/context guard.
+    Kv {
+        backend_id: String,
+        estimated_prompt_tokens: usize,
+        max_safe_prompt_tokens: usize,
+    },
+    /// Every suitable backend is at its concurrency cap (external review
+    /// item 5). The caller should admit via a bounded queue or return 429
+    /// with Retry-After instead of piling onto a full backend.
+    Capacity(CapacityExhausted),
 }
 
 impl std::fmt::Display for KvGuardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "prompt (~{} tokens) exceeds safe KV/context guard ({} tokens) on backend '{}'",
-            self.estimated_prompt_tokens, self.max_safe_prompt_tokens, self.backend_id
-        )
+        match self {
+            KvGuardError::Kv {
+                backend_id,
+                estimated_prompt_tokens,
+                max_safe_prompt_tokens,
+            } => write!(
+                f,
+                "prompt (~{} tokens) exceeds safe KV/context guard ({} tokens) on backend '{}'",
+                estimated_prompt_tokens, max_safe_prompt_tokens, backend_id
+            ),
+            KvGuardError::Capacity(e) => write!(f, "{}", e),
+        }
     }
 }
 
@@ -81,6 +213,42 @@ pub struct FleetRouter {
     global_prefix_mode: PrefixMode,
     sticky: Arc<RwLock<HashMap<Uuid, StickyRoute>>>,
     circuits: Arc<RwLock<HashMap<String, CircuitState>>>,
+    /// Env-overridable scoring constants (external review: no unmeasured
+    /// constant baked in). Read once at startup.
+    tuning: FleetTuning,
+}
+
+/// Scoring constants, overridable via env so nothing unmeasured is baked in:
+/// - `FLEET_DEFAULT_PREFILL_RATE` (tok/s, until a backend's own is learned)
+/// - `FLEET_DEFAULT_DECODE_RATE` (tok/s, until a backend's own is learned)
+#[derive(Clone, Copy, Debug)]
+pub struct FleetTuning {
+    pub default_prefill_rate: f64,
+    pub default_decode_rate: f64,
+}
+
+impl Default for FleetTuning {
+    fn default() -> Self {
+        Self {
+            default_prefill_rate: DEFAULT_PREFILL_RATE,
+            default_decode_rate: DEFAULT_DECODE_RATE,
+        }
+    }
+}
+
+impl FleetTuning {
+    fn from_env() -> Self {
+        Self {
+            default_prefill_rate: crate::startup_env::parsed_env(
+                "FLEET_DEFAULT_PREFILL_RATE",
+                DEFAULT_PREFILL_RATE,
+            ),
+            default_decode_rate: crate::startup_env::parsed_env(
+                "FLEET_DEFAULT_DECODE_RATE",
+                DEFAULT_DECODE_RATE,
+            ),
+        }
+    }
 }
 
 impl FleetRouter {
@@ -91,6 +259,7 @@ impl FleetRouter {
             global_prefix_mode: effective_prefix,
             sticky: Arc::new(RwLock::new(HashMap::new())),
             circuits: Arc::new(RwLock::new(HashMap::new())),
+            tuning: FleetTuning::from_env(),
         }
     }
 
@@ -186,6 +355,7 @@ impl FleetRouter {
                     req.trajectory_id,
                     req.is_anthropic_endpoint,
                     "explicit_backend_header",
+                    None,
                 );
             }
         }
@@ -210,39 +380,17 @@ impl FleetRouter {
                             req.trajectory_id,
                             req.is_anthropic_endpoint,
                             "exact_model_match",
+                            None,
                         );
                     }
                 }
             }
         }
 
-        // 2. Trajectory-sticky affinity (preserve warm KV cache unless escalation broke affinity).
-        // A backend at its in-flight limit would only queue the request behind the current
-        // ones, so fall through to role-based selection even though the KV cache stays warm.
-        if !escalation.break_sticky_affinity {
-            if let Some(trajectory_id) = req.trajectory_id {
-                if let Some(sticky_id) = self.get_sticky(trajectory_id) {
-                    if let Some(backend) = enabled.iter().copied().find(|b| b.id == sticky_id) {
-                        if self.is_healthy(&backend.id)
-                            && backend_fits_prompt(backend, estimated_tokens)
-                            && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
-                            && !backend
-                                .at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0))
-                        {
-                            return self.finalize_target(
-                                backend,
-                                &enabled,
-                                estimated_tokens,
-                                escalation,
-                                Some(trajectory_id),
-                                req.is_anthropic_endpoint,
-                                "trajectory_sticky_affinity",
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        // 2. (Removed) Trajectory-sticky affinity no longer returns early:
+        // the sticky backend is now preferred inside role-based selection via
+        // the time score (its cached prefix lowers its cost), and a queued
+        // backend loses to an idle one automatically (external review item 4).
 
         // 3. Role-based selection with fallback order, preferring healthy backends that fit KV guard
         //    and balancing shared roles across whichever backend has fewer in-flight requests.
@@ -254,7 +402,7 @@ impl FleetRouter {
 
         let mut chosen: Option<&BackendConfig> = None;
         let mut busy_spillover = false;
-        let mut first_role_candidate: Option<&BackendConfig> = None;
+        let mut selected_score_seconds: Option<f64> = None;
 
         for role in escalation.role.fallback_order() {
             if escalation.break_sticky_affinity
@@ -268,13 +416,8 @@ impl FleetRouter {
                 .iter()
                 .copied()
                 .filter(|backend| {
-                    if !backend.roles.contains(role) {
-                        return false;
-                    }
-                    if first_role_candidate.is_none() {
-                        first_role_candidate = Some(backend);
-                    }
-                    self.is_healthy(&backend.id)
+                    backend.roles.contains(role)
+                        && self.is_healthy(&backend.id)
                         && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
                         && backend_fits_prompt(backend, estimated_tokens)
                         && !backend.at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0))
@@ -300,20 +443,33 @@ impl FleetRouter {
             };
 
             let primary_id = &pool[0].id;
-            // KV-affinity selection: score by in-flight load minus the
-            // reusable-prefix estimate, so a backend holding this
-            // trajectory's warm prefix wins a tie or beats a modestly
-            // busier cold backend. `min_by_key` returns the first
-            // minimum, preserving config order on ties.
+            // Time-based selection (external review items 2+3): score each
+            // candidate by estimated seconds to complete THIS request —
+            // queued work ahead of it (wait) plus its own prefill+decode
+            // cost — with the prompt reduced by the prefix the backend
+            // already holds for this conversation. Sticky affinity falls out
+            // naturally: a warm backend skips re-prefill and wins unless its
+            // queue costs more than re-prefilling elsewhere.
+            let expected_output = req
+                .expected_output_tokens
+                .unwrap_or(role_typical_output_tokens(&escalation.role));
             let selected = *pool
                 .iter()
-                .min_by_key(|b| {
-                    let load = in_flight.get(&b.id).copied().unwrap_or(0);
-                    let affinity = self.kv_affinity_bonus(req.trajectory_id, &b.id);
-                    load.saturating_sub(affinity.min(load.max(1)))
+                .min_by(|a, b| {
+                    let score_a = self.time_score(req, a, estimated_tokens, expected_output);
+                    let score_b = self.time_score(req, b, estimated_tokens, expected_output);
+                    score_a
+                        .partial_cmp(&score_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .expect("non-empty candidate pool");
             busy_spillover = &selected.id != primary_id;
+            selected_score_seconds = Some(self.time_score(
+                req,
+                &selected,
+                estimated_tokens,
+                expected_output,
+            ));
             chosen = Some(selected);
             break;
         }
@@ -394,23 +550,34 @@ impl FleetRouter {
                     }
                 }
                 None
-            })
-            .or_else(|| {
-                enabled
-                    .iter()
-                    .copied()
-                    .filter(|b| {
-                        self.is_healthy(&b.id)
-                            && backend_fits_prompt(b, estimated_tokens)
-                            && !b.at_capacity(in_flight.get(&b.id).copied().unwrap_or(0))
-                    })
-                    .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
-            })
-            .or(first_role_candidate)
-            .or_else(|| enabled.first().copied());
+            });
+        // External review item 5: no last-resort fallback. When every
+        // suitable backend is at capacity, return None so the caller can
+        // admit via the bounded queue / 429 path instead of piling onto a
+        // full backend's generation.
 
         let Some(backend) = chosen else {
-            return Ok(None);
+            // External review item 5: every suitable backend is at its
+            // concurrency cap. Report the role's backends and a Retry-After
+            // derived from the least-loaded one's estimated wait, so the
+            // caller can admit via a bounded queue or 429 instead of piling
+            // onto a full backend.
+            let role_backends: Vec<String> = enabled
+                .iter()
+                .filter(|b| b.roles.contains(&escalation.role))
+                .map(|b| b.id.clone())
+                .collect();
+            let retry_after_secs = enabled
+                .iter()
+                .filter(|b| b.roles.contains(&escalation.role))
+                .map(|b| req.load.wait_seconds(&b.id, &self.tuning))
+                .fold(f64::INFINITY, f64::min)
+                .ceil()
+                .max(1.0) as u64;
+            return Err(KvGuardError::Capacity(CapacityExhausted {
+                role_backends,
+                retry_after_secs,
+            }));
         };
 
         let reason = if escalation.escalated {
@@ -429,6 +596,7 @@ impl FleetRouter {
             req.trajectory_id,
             req.is_anthropic_endpoint,
             &reason,
+            selected_score_seconds,
         )
     }
 
@@ -442,6 +610,7 @@ impl FleetRouter {
         trajectory_id: Option<Uuid>,
         is_anthropic_endpoint: bool,
         reason: &str,
+        score_seconds: Option<f64>,
     ) -> Result<Option<ResolvedTarget>, KvGuardError> {
         let selected = if backend_fits_prompt(backend, estimated_tokens) {
             backend
@@ -468,7 +637,7 @@ impl FleetRouter {
             );
             spillover
         } else {
-            return Err(KvGuardError {
+            return Err(KvGuardError::Kv {
                 backend_id: backend.id.clone(),
                 estimated_prompt_tokens: estimated_tokens,
                 max_safe_prompt_tokens: backend.max_safe_prompt_tokens().unwrap_or(0),
@@ -507,6 +676,7 @@ impl FleetRouter {
             selection_reason: reason.to_string(),
             escalation,
             estimated_prompt_tokens: estimated_tokens,
+            score_seconds,
         }))
     }
 
@@ -533,6 +703,26 @@ impl FleetRouter {
             .filter(|r| r.backend_id == backend_id)
             .map(|r| r.last_prompt_tokens)
             .unwrap_or(0)
+    }
+
+    /// Estimated seconds for THIS request on this backend: work queued ahead
+    /// (wait) + this request's own prefill/decode cost, with the prompt
+    /// reduced by the prefix the backend already holds for this conversation.
+    fn time_score(
+        &self,
+        req: &RouteRequest<'_>,
+        backend: &BackendConfig,
+        estimated_tokens: usize,
+        expected_output: usize,
+    ) -> f64 {
+        let cached = self.kv_affinity_bonus(req.trajectory_id, &backend.id);
+        let uncached = estimated_tokens.saturating_sub(cached);
+        req.load.score_seconds(
+            &backend.id,
+            uncached,
+            expected_output,
+            &self.tuning,
+        )
     }
 
     pub(crate) fn set_sticky(&self, trajectory_id: Uuid, backend_id: &str, prompt_tokens: usize) {

@@ -46,6 +46,10 @@ struct ActiveRequestEntry {
     estimated_prompt_tokens: Option<usize>,
     started_at: Instant,
     first_token_at: Option<Instant>,
+    /// Queued (prefill, decode) tokens this request contributes to its
+    /// backend's ledger; removed on finish (time-based routing, review
+    /// items 2+5).
+    queued: (f64, f64),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -79,7 +83,17 @@ pub struct LiveStatusHub {
     recent: Arc<RwLock<VecDeque<LiveEvent>>>,
     /// Learned cold-prefill speed per backend (tokens/sec), used for progress/ETA estimates.
     prefill_rates: Arc<RwLock<HashMap<String, f64>>>,
+    /// Learned decode speed per backend (tokens/sec), from output tokens over
+    /// generation time. Seeded with a typical ~60 tok/s until measured.
+    decode_rates: Arc<RwLock<HashMap<String, f64>>>,
+    /// Queued work per backend in estimated tokens, split into prefill
+    /// (uncached prompt) and decode (expected output). Added at dispatch,
+    /// subtracted at completion — the time-based load signal for routing.
+    queued_tokens: Arc<RwLock<HashMap<String, (f64, f64)>>>,
 }
+
+/// Typical decode speed until a backend's own is learned (tokens/sec).
+const DEFAULT_DECODE_RATE: f64 = 60.0;
 
 impl Default for LiveStatusHub {
     fn default() -> Self {
@@ -95,6 +109,8 @@ impl LiveStatusHub {
             active: Arc::new(RwLock::new(HashMap::new())),
             recent: Arc::new(RwLock::new(VecDeque::with_capacity(RECENT_CAPACITY))),
             prefill_rates: Arc::new(RwLock::new(HashMap::new())),
+            decode_rates: Arc::new(RwLock::new(HashMap::new())),
+            queued_tokens: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -168,6 +184,7 @@ impl LiveStatusHub {
         escalated: bool,
         estimated_prompt_tokens: Option<usize>,
         detail: Option<String>,
+        queued: (f64, f64),
     ) -> ActiveRequestGuard {
         let request_id = Uuid::new_v4();
         let entry = ActiveRequestEntry {
@@ -184,9 +201,17 @@ impl LiveStatusHub {
             estimated_prompt_tokens,
             started_at: Instant::now(),
             first_token_at: None,
+            queued,
         };
         if let Ok(mut active) = self.active.write() {
             active.insert(request_id, entry);
+        }
+        // Ledger the queued work so concurrent routing decisions see it
+        // (time-based scoring, review items 2+5).
+        if queued.0 > 0.0 || queued.1 > 0.0 {
+            if let Some(bid) = backend_id.as_ref() {
+                self.queue_tokens(bid, queued.0 as usize, queued.1 as usize);
+            }
         }
         self.publish(LiveEvent {
             timestamp: Utc::now(),
@@ -285,6 +310,13 @@ impl LiveStatusHub {
             .and_then(|mut active| active.remove(&request_id));
         if let Some(entry) = removed {
             let elapsed_ms = entry.started_at.elapsed().as_millis() as u64;
+            // Remove this request's contribution from the backend's queue
+            // ledger (time-based scoring, review items 2+5).
+            if entry.queued.0 > 0.0 || entry.queued.1 > 0.0 {
+                if let Some(bid) = entry.backend_id.as_ref() {
+                    self.dequeue_tokens(bid, entry.queued.0 as usize, entry.queued.1 as usize);
+                }
+            }
             self.publish(LiveEvent {
                 timestamp: Utc::now(),
                 kind: kind.to_string(),
@@ -315,6 +347,81 @@ impl LiveStatusHub {
             }
         }
         counts
+    }
+
+    /// Record a dispatch: add this request's estimated prefill (uncached
+    /// prompt) and decode (expected output) tokens to the backend's queue.
+    /// Called at routing time; subtracted when the request finishes.
+    pub fn queue_tokens(&self, backend_id: &str, prefill_tokens: usize, decode_tokens: usize) {
+        if let Ok(mut queued) = self.queued_tokens.write() {
+            let entry = queued.entry(backend_id.to_string()).or_insert((0.0, 0.0));
+            entry.0 += prefill_tokens as f64;
+            entry.1 += decode_tokens as f64;
+        }
+    }
+
+    /// Remove a finished request's tokens from the backend's queue.
+    pub fn dequeue_tokens(&self, backend_id: &str, prefill_tokens: usize, decode_tokens: usize) {
+        if let Ok(mut queued) = self.queued_tokens.write() {
+            if let Some(entry) = queued.get_mut(backend_id) {
+                entry.0 = (entry.0 - prefill_tokens as f64).max(0.0);
+                entry.1 = (entry.1 - decode_tokens as f64).max(0.0);
+            }
+        }
+    }
+
+    /// Build the routing-time load snapshot: queued token ledger plus learned
+    /// prefill/decode rates per backend (time-based scoring, review items 2+5).
+    pub fn load_snapshot(&self) -> crate::fleet::LoadSnapshot {
+        crate::fleet::LoadSnapshot {
+            queued_tokens: self.queued_token_counts(),
+            prefill_rates: self
+                .prefill_rates
+                .read()
+                .map(|r| r.clone())
+                .unwrap_or_default(),
+            decode_rates: self
+                .decode_rates
+                .read()
+                .map(|r| r.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Snapshot of queued (prefill, decode) token pairs per backend.
+    pub fn queued_token_counts(&self) -> HashMap<String, (f64, f64)> {
+        self.queued_tokens.read().map(|q| q.clone()).unwrap_or_default()
+    }
+
+    /// Learned decode speed for a backend (tokens/sec), seeded at
+    /// DEFAULT_DECODE_RATE until measured.
+    pub fn decode_rate(&self, backend_id: &str) -> f64 {
+        self.decode_rates
+            .read()
+            .ok()
+            .and_then(|r| r.get(backend_id).copied())
+            .unwrap_or(DEFAULT_DECODE_RATE)
+    }
+
+    /// Learn decode speed from a completed generation: output tokens over
+    /// generation time (first token to completion). Same EMA as prefill.
+    pub fn learn_decode_rate(&self, backend_id: &str, output_tokens: usize, gen_ms: u64) {
+        if output_tokens < 50 || gen_ms < 1_000 {
+            return;
+        }
+        let sample = output_tokens as f64 / (gen_ms as f64 / 1000.0);
+        if let Ok(mut rates) = self.decode_rates.write() {
+            match rates.get_mut(backend_id) {
+                Some(current) => {
+                    if sample <= *current * 3.0 {
+                        *current = *current * 0.7 + sample * 0.3;
+                    }
+                }
+                None => {
+                    rates.insert(backend_id.to_string(), sample);
+                }
+            }
+        }
     }
 
     pub fn snapshot(&self, repo_filter: Option<&str>) -> LiveStatusSnapshot {
@@ -1347,6 +1454,7 @@ mod tests {
             false,
             Some(12_000),
             None,
+            (0.0, 0.0),
         );
         assert_eq!(hub.snapshot(None).active_count, 1);
 
@@ -1381,6 +1489,7 @@ mod tests {
                 false,
                 None,
                 None,
+                (0.0, 0.0),
             );
             assert_eq!(hub.snapshot(None).active_count, 1);
         }

@@ -8,8 +8,11 @@ mod tests;
 
 pub use adapter::{apply_model_adapter, estimate_prompt_tokens};
 pub use config::{
-    BackendConfig, BackendKind, FleetConfig, FleetRole, ModelFamily, PrefixMode, ReasoningEffort,
-    RiskProfile,
+    BackendConfig, BackendKind, DEFAULT_MAX_IN_FLIGHT, FleetConfig, FleetRole, ModelFamily,
+    PrefixMode, ReasoningEffort, RiskProfile,
 };
 pub use escalation::{evaluate_escalation, EscalationDecision, TrajectorySignals};
-pub use router::{FleetRouter, KvGuardError, ResolvedTarget, RouteRequest};
+pub use router::{
+    role_typical_output_tokens, CapacityExhausted, FleetRouter, FleetTuning, KvGuardError,
+    LoadSnapshot, ResolvedTarget, RouteRequest,
+};

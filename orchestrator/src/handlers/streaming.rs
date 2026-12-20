@@ -92,6 +92,17 @@ async fn finalize_openai_stream_completion(
         done_finalizer
             .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
             .await;
+        // Learn decode speed: generated tokens over generation time
+        // (first token to completion). Feeds time-based routing scores.
+        if let Some(first_at) = first_token_at {
+            let gen_ms = first_at.elapsed().as_millis() as u64;
+            let usage = crate::sse::extract_token_usage_from_sse(&raw);
+            state.live_status.learn_decode_rate(
+                &stream_meta.backend_id,
+                usage.generated_tokens as usize,
+                gen_ms,
+            );
+        }
         live_guard.complete_ref(Some("ok".to_string()));
         None
     }

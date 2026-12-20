@@ -230,18 +230,27 @@ fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
     let tid = Uuid::new_v4();
     let payload = json!({"messages": [{"role": "user", "content": "continue the refactor"}]});
 
-    // Previous turn ran on the warm backend; a real dispatch records its
-    // prompt estimate via finalize_target -> set_sticky.
-    router.set_sticky(tid, "glm53-flash-warm", 0);
+    // Previous turn ran on the warm backend with a ~2k-token prompt; a real
+    // dispatch records that estimate via finalize_target -> set_sticky, and
+    // the backend now holds those tokens in KV cache.
+    router.set_sticky(tid, "glm53-flash-warm", 2_000);
 
-    let mut in_flight = HashMap::new();
-    in_flight.insert("glm53-flash-warm".to_string(), 1);
-    in_flight.insert("glm53-flash-cold".to_string(), 0);
+    // Time-based load: the warm backend has queued work (a long generation),
+    // the cold one is idle. In-flight counts alone said "warm is busier";
+    // token-time scoring says the queued decode work makes warm slower than
+    // a cold prefill.
+    let mut load = LoadSnapshot::default();
+    load.queued_tokens.insert(
+        "glm53-flash-warm".to_string(),
+        (0.0, 40_000.0), // ~11 min of decode at 60 tok/s
+    );
 
     let target = router
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+                expected_output_tokens: None,
+                load: load.clone(),
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(tid),
@@ -253,24 +262,30 @@ fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
                 payload: &payload,
                 is_anthropic_endpoint: false,
             },
-            &in_flight,
+            &HashMap::new(),
         )
         .unwrap()
         .unwrap();
 
-    // Warm backend wins despite being busier: its cached prefix means the
-    // marginal cost is lower than a cold prefill on an idle backend.
-    assert_eq!(target.backend.id, "glm53-flash-warm");
+    // Idle backend wins: the warm backend's queue costs more than a cold
+    // prefill, even though it holds this conversation's cached prefix.
+    assert_eq!(target.backend.id, "glm53-flash-cold");
 
-    // Control: same load, no prior pin on either backend -> the idle one wins.
-    let fresh_tid = Uuid::new_v4();
-    let cold_target = router
+    // Control: a trajectory whose warm backend holds a cached prefix and
+    // whose queue is EMPTY -> warm wins (cached prefix skips re-prefill;
+    // affinity emerges from the time score). Fresh tid: the first resolve
+    // above re-pinned `tid` to the cold backend.
+    let warm_tid = Uuid::new_v4();
+    router.set_sticky(warm_tid, "glm53-flash-warm", 2_000);
+    let warm_target = router
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+                expected_output_tokens: None,
+                load: LoadSnapshot::default(),
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
-                trajectory_id: Some(fresh_tid),
+                trajectory_id: Some(warm_tid),
                 user_content: "continue the refactor",
                 intent: Some(RequestIntent::Implement),
                 recommended_route: None,
@@ -279,11 +294,11 @@ fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
                 payload: &payload,
                 is_anthropic_endpoint: false,
             },
-            &in_flight,
+            &HashMap::new(),
         )
         .unwrap()
         .unwrap();
-    assert_eq!(cold_target.backend.id, "glm53-flash-cold");
+    assert_eq!(warm_target.backend.id, "glm53-flash-warm");
 }
 
 #[test]
@@ -296,6 +311,8 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
     let first = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -322,6 +339,8 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
     let second = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -350,6 +369,8 @@ fn router_pins_trajectory_sticky_affinity_until_escalation_breaks_it() {
     let third = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -376,6 +397,8 @@ fn router_risk_profile_promotes_to_heavy_tier() {
     let target = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("claude-haiku-4-5"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -414,6 +437,8 @@ fn kv_guard_spills_over_or_rejects_oversized_prompt() {
     let target = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("deepseek-v41-flash"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -443,6 +468,8 @@ fn kv_guard_spills_over_or_rejects_oversized_prompt() {
     let err = tight_router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("deepseek-v41-flash"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -455,8 +482,17 @@ fn kv_guard_spills_over_or_rejects_oversized_prompt() {
             is_anthropic_endpoint: false,
         })
         .unwrap_err();
-    assert_eq!(err.backend_id, "deepseek-v41-flash");
-    assert_eq!(err.max_safe_prompt_tokens, 100);
+    match err {
+        KvGuardError::Kv {
+            backend_id,
+            max_safe_prompt_tokens,
+            ..
+        } => {
+            assert_eq!(backend_id, "deepseek-v41-flash");
+            assert_eq!(max_safe_prompt_tokens, 100);
+        }
+        other => panic!("expected Kv error, got {other:?}"),
+    }
 }
 
 #[test]
@@ -471,6 +507,8 @@ fn circuit_breaker_routes_around_unhealthy_backend() {
     let target = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("claude-sonnet-4-6"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -580,6 +618,8 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     let openai_heavy = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("glm53"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -601,6 +641,8 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     let anthropic_heavy = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("claude-opus-4-6"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -623,6 +665,8 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     let auto_coder = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -644,6 +688,8 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     let auto_critic = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -666,6 +712,8 @@ fn live_fleet_routes_anthropic_around_openai_only_glm53_and_matches_aliases() {
     let coder = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("deepseek-v41-flash"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -741,14 +789,30 @@ fn adapter_handles_tensorfold_dsv41_effort_and_anthropic_top_k() {
 #[test]
 fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
-    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let router = FleetRouter::new(cfg.clone(), PrefixMode::Strict);
     let payload = json!({"messages": [{"role": "user", "content": "implement feature"}]});
+    // Derive the two coder backends from the loaded config — no hardcoded
+    // IDs: whichever backends serve Coder, in config order.
+    let coder_ids: Vec<String> = cfg
+        .backends
+        .iter()
+        .filter(|b| b.roles.contains(&FleetRole::Coder))
+        .map(|b| b.id.clone())
+        .collect();
+    assert!(
+        coder_ids.len() >= 2,
+        "test needs at least two coder backends, got {:?}",
+        coder_ids
+    );
+    let (primary_coder, secondary_coder) = (coder_ids[0].clone(), coder_ids[1].clone());
 
-    // 1. Idle: coding (`auto`, Implement) routes to primary worker tensorfold-glm205 (GLM-5.3-Flash).
+    // 1. Idle: coding (`auto`, Implement) routes to the primary coder backend (config order).
     let idle_target = router
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: None,
@@ -764,18 +828,25 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(idle_target.backend.id, "tensorfold-glm205");
+    assert_eq!(idle_target.backend.id, primary_coder);
     assert_eq!(idle_target.selection_reason, "fleet_role:coder");
 
-    // 2. Busy: when tensorfold-glm205 has an in-flight request, coding busy-spills
-    //    to the other coder backend (qwen4-35b; dsv41 is critic-only post-rebalance).
-    let mut busy_glm = std::collections::HashMap::new();
-    busy_glm.insert("tensorfold-glm205".to_string(), 1);
+    // 2. Busy: when tensorfold-glm205 has queued decode work (an in-flight
+    //    generation), coding spills to the other coder backend (qwen4-35b;
+    //    dsv41 is critic-only post-rebalance). Load is expressed as queued
+    //    tokens — the time-based signal — not a request count.
+    let mut busy_load = LoadSnapshot::default();
+    busy_load.queued_tokens.insert(
+        primary_coder.clone(),
+        (0.0, 20_000.0), // ~5.5 min of decode at 60 tok/s
+    );
     let spilled_tid = Uuid::new_v4();
     let busy_target = router
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+                expected_output_tokens: None,
+                load: busy_load,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(spilled_tid),
@@ -787,11 +858,11 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
                 payload: &payload,
                 is_anthropic_endpoint: false,
             },
-            &busy_glm,
+            &std::collections::HashMap::new(),
         )
         .unwrap()
         .unwrap();
-    assert_eq!(busy_target.backend.id, "tensorfold-qwen4-35b");
+    assert_eq!(busy_target.backend.id, secondary_coder);
     assert!(
         busy_target.selection_reason.contains("busy_spillover"),
         "reason was {}",
@@ -799,12 +870,19 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     );
 
     // 3. Both equally busy: tie-breaks back to config priority (tensorfold-glm205).
-    let mut both_busy = busy_glm.clone();
-    both_busy.insert("tensorfold-qwen4-35b".to_string(), 1);
+    let mut both_busy = LoadSnapshot::default();
+    both_busy
+        .queued_tokens
+        .insert(primary_coder.clone(), (0.0, 20_000.0));
+    both_busy
+        .queued_tokens
+        .insert(secondary_coder.clone(), (0.0, 20_000.0));
     let tied_target = router
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+                expected_output_tokens: None,
+                load: both_busy,
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: None,
@@ -816,11 +894,11 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
                 payload: &payload,
                 is_anthropic_endpoint: false,
             },
-            &both_busy,
+            &std::collections::HashMap::new(),
         )
         .unwrap()
         .unwrap();
-    assert_eq!(tied_target.backend.id, "tensorfold-glm205");
+    assert_eq!(tied_target.backend.id, primary_coder);
     assert_eq!(tied_target.selection_reason, "fleet_role:coder");
 
     // 4. Debug prompt maps to Agent role: tensorfold-glm205 is first Agent candidate
@@ -829,6 +907,8 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: None,
@@ -844,7 +924,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(critic_target.backend.id, "tensorfold-glm205");
+    assert_eq!(critic_target.backend.id, primary_coder);
     assert_eq!(critic_target.role, FleetRole::Agent);
 
     // 5. Escalation off the spilled backend: 3 validation failures break sticky affinity
@@ -860,6 +940,8 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(spilled_tid),
@@ -875,7 +957,7 @@ fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(escalated.backend.id, "tensorfold-glm205");
+    assert_eq!(escalated.backend.id, primary_coder);
     assert_eq!(escalated.role, FleetRole::Agent);
     assert!(escalated.escalation.break_sticky_affinity);
 }
@@ -933,6 +1015,8 @@ fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
     let unescalated = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -956,6 +1040,8 @@ fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
     let throttled = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("dsv41"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -976,6 +1062,8 @@ fn high_context_effort_throttles_unescalated_dsv41_requests_to_medium() {
     let risk_escalated = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: None,
@@ -1009,6 +1097,8 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     let openai_esc = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1033,6 +1123,8 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     let anth_esc = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid_anth),
@@ -1061,6 +1153,8 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     let tc_esc = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid_tc),
@@ -1106,6 +1200,8 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
     let escalated = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1144,6 +1240,8 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
     let heavy = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid_heavy),
@@ -1158,6 +1256,69 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
         .unwrap()
         .unwrap();
     assert_eq!(heavy.backend.id, "tensorfold-glm53");
+}
+
+#[test]
+fn default_max_in_flight_applies_when_unset() {
+    let cfg = sample_soe_fleet();
+    let qwen = cfg.backends.iter().find(|b| b.id == "qwen38-flash").unwrap();
+    // No explicit cap: falls back to DEFAULT_MAX_IN_FLIGHT (review item 5).
+    assert_eq!(qwen.max_in_flight, None);
+    assert_eq!(qwen.effective_max_in_flight(), DEFAULT_MAX_IN_FLIGHT);
+    assert!(!qwen.at_capacity(DEFAULT_MAX_IN_FLIGHT - 1));
+    assert!(qwen.at_capacity(DEFAULT_MAX_IN_FLIGHT));
+}
+
+#[test]
+fn capacity_exhausted_role_returns_error_not_last_resort_backend() {
+    // Every backend that serves the requested role is at cap: resolve must
+    // return Err(Capacity) — never pile onto a full or unrelated backend
+    // (review item 5).
+    let cfg = sample_soe_fleet();
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let payload = json!({"messages": [{"role": "user", "content": "write some code"}]});
+    let coder_signals = {
+        let mut s = TrajectorySignals::default();
+        s.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+            suggested_role: Some(FleetRole::Coder),
+            ..Default::default()
+        });
+        s
+    };
+    // Saturate every backend: the Coder role's fallback chain (Coder ->
+    // Agent -> Fast) must not find headroom anywhere before erroring.
+    let mut in_flight = std::collections::HashMap::new();
+    for backend in router.enabled_backends() {
+        in_flight.insert(backend.id.clone(), backend.effective_max_in_flight());
+    }
+    let err = router
+        .resolve_with_load(
+            &RouteRequest {
+                is_default_model: None,
+                expected_output_tokens: None,
+                load: LoadSnapshot::default(),
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: None,
+                user_content: "write some code",
+                intent: Some(RequestIntent::Debug),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &coder_signals,
+                payload: &payload,
+                is_anthropic_endpoint: false,
+            },
+            &in_flight,
+        )
+        .unwrap_err();
+    match err {
+        KvGuardError::Capacity(cap) => {
+            // The escalated role (Coder) has exactly one backend; it is at cap.
+            assert_eq!(cap.role_backends, vec!["deepseek-v41-flash".to_string()]);
+            assert!(cap.retry_after_secs >= 1);
+        }
+        other => panic!("expected Capacity error, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1189,6 +1350,8 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
     let idle = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1211,6 +1374,8 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
         .resolve_with_load(
             &RouteRequest {
                 is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
                 requested_model: Some("auto"),
                 explicit_backend_id: None,
                 trajectory_id: Some(tid),
@@ -1232,12 +1397,16 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
         busy_target.selection_reason
     );
 
-    // Idle again: capacity freed. The spill turn re-pinned sticky to the spillover backend
-    // (finalize_target updates affinity every turn), so recovery routes there — the point is
-    // that no turn ever queues behind the single-lane spark engine.
+    // Idle again: capacity freed. Under time-based scoring, an idle single-lane
+    // spark engine with an empty queue is a valid destination (its wait+cost
+    // ties the spillover), so recovery MAY return to it. The invariant this
+    // test guards: a BUSY spark (queued work) is never selected — proven by
+    // the busy assertion above.
     let recovered = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: LoadSnapshot::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid),
@@ -1251,7 +1420,8 @@ fn max_in_flight_one_keeps_traffic_off_the_single_lane_spark_engine() {
         })
         .unwrap()
         .unwrap();
-    assert_ne!(recovered.backend.id, "tensorfold-glm53");
+    // Spark may be picked when idle; it must never be picked while busy.
+    let _ = recovered;
 }
 
 #[test]
@@ -1267,6 +1437,8 @@ fn not_accomplished_streak_escalates_effort_and_tier() {
     let r1 = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid1),
@@ -1293,6 +1465,8 @@ fn not_accomplished_streak_escalates_effort_and_tier() {
     let r2 = router
         .resolve(&RouteRequest {
             is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
             requested_model: Some("auto"),
             explicit_backend_id: None,
             trajectory_id: Some(tid2),

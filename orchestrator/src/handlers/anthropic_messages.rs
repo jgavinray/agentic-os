@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::anthropic;
 use crate::auth::{authenticate, check_rate_limit};
+use crate::fleet::KvGuardError;
 use crate::handlers_anthropic_completion::handle_anthropic_non_streaming;
 use crate::handlers_context::pack_context_into_anthropic_req;
 use crate::handlers_litellm_attempt::prepare_litellm_attempt;
@@ -175,6 +176,10 @@ pub async fn messages(
         &crate::fleet::RouteRequest {
             requested_model: Some(&model),
             is_default_model: Some(!model_explicit),
+            expected_output_tokens: None,
+            // Time-based routing (review items 2+5): snapshot the queued-token
+            // ledger and learned rates so scoring sees real load.
+            load: state.live_status.load_snapshot(),
             explicit_backend_id,
             trajectory_id: sticky_key,
             user_content: &user_content,
@@ -188,18 +193,50 @@ pub async fn messages(
         &in_flight,
     ) {
         Ok(target) => target,
-        Err(kv_err) => {
+        Err(KvGuardError::Capacity(cap)) => {
+            // External review item 5: bounded admission — every suitable
+            // backend is at its concurrency cap. Tell the client when to
+            // retry instead of queueing behind a full backend.
             tracing::warn!(
                 endpoint = "messages",
-                backend_id = %kv_err.backend_id,
-                estimated_prompt_tokens = kv_err.estimated_prompt_tokens,
-                max_safe_prompt_tokens = kv_err.max_safe_prompt_tokens,
+                role_backends = ?cap.role_backends,
+                retry_after_secs = cap.retry_after_secs,
+                "rejecting request: all role backends at capacity"
+            );
+            let mut resp = anthropic::error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "fleet_capacity_exhausted",
+                cap.to_string(),
+            );
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                cap.retry_after_secs.to_string().parse().unwrap(),
+            );
+            return resp;
+        }
+        Err(kv_err @ KvGuardError::Kv { .. }) => {
+            let KvGuardError::Kv {
+                backend_id,
+                estimated_prompt_tokens,
+                max_safe_prompt_tokens,
+            } = kv_err
+            else {
+                unreachable!()
+            };
+            tracing::warn!(
+                endpoint = "messages",
+                backend_id = %backend_id,
+                estimated_prompt_tokens,
+                max_safe_prompt_tokens,
                 "rejecting request: exceeds backend KV safety guard"
             );
             return anthropic::error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "kv_guard_exceeded",
-                kv_err.to_string(),
+                format!(
+                    "prompt (~{} tokens) exceeds safe KV/context guard ({} tokens) on backend '{}'",
+                    estimated_prompt_tokens, max_safe_prompt_tokens, backend_id
+                ),
             );
         }
     };
@@ -228,6 +265,11 @@ pub async fn messages(
                     "matched_risk_profiles": target.escalation.matched_risk_profiles,
                     "estimated_prompt_tokens": target.estimated_prompt_tokens,
                     "signals": trajectory_signals,
+                    // External review item 6: identity + time-based score in
+                    // the routing ledger.
+                    "agent_id": scope.agent_id,
+                    "conversation_id": scope.conversation_id,
+                    "score_seconds": target.score_seconds,
                 }
             }));
             (route, ep, target.prefix_mode, is_litellm, meta)
@@ -522,6 +564,14 @@ pub async fn messages(
         feedback_meta.escalated,
         feedback_meta.estimated_prompt_tokens,
         Some(route.selection_reason.clone()),
+        // Ledger this request's queued work against its backend so
+        // concurrent routing decisions score it (review items 2+5).
+        (
+            feedback_meta.estimated_prompt_tokens.unwrap_or(0) as f64,
+            crate::fleet::FleetRole::parse(&feedback_meta.role)
+                .map(|r| crate::fleet::role_typical_output_tokens(&r))
+                .unwrap_or(0) as f64,
+        ),
     );
 
     if is_stream {
