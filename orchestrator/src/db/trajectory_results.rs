@@ -23,6 +23,7 @@ pub async fn emit_trajectory_result_once(
     };
     let summary =
         crate::trajectory::summarize_trajectory(trajectory_id, &source_events, boundary_reason);
+    emit_interruption_diagnostic(pool, trajectory_id, &first_event, &source_events, boundary_reason).await;
     let result_event = crate::trajectory::trajectory_result_event(
         &first_event.session_id,
         &first_event.repo,
@@ -87,4 +88,199 @@ async fn insert_trajectory_result_event(
         result.is_ok(),
     );
     result
+}
+
+/// Early-warning diagnostic for judge over-claiming: the trailing post-turn
+/// judgment said `accomplished`, yet the user sent a new message mid-trajectory
+/// (BoundaryReason::NewUserMessage), ending it as `abandoned`. This measures
+/// P(user continued | judge said accomplished) vs the not-accomplished baseline.
+///
+/// Deliberately NOT a harness_outcome_events row: a mid-work user message is
+/// not a human rejection, and `accepted=false` there would poison calibration.
+/// This is a separate diagnostic channel in agent_events.
+async fn emit_interruption_diagnostic(
+    pool: &Pool,
+    trajectory_id: Uuid,
+    first_event: &AgentEvent,
+    source_events: &[AgentEvent],
+    boundary_reason: Option<crate::trajectory::BoundaryReason>,
+) {
+    let Some(req) =
+        interruption_diagnostic_request(trajectory_id, first_event, source_events, boundary_reason)
+    else {
+        return;
+    };
+    let event = match crate::db::event_from_append_request(&req) {
+        Ok(event) => event,
+        Err(e) => {
+            tracing::warn!(trajectory_id = %trajectory_id, "invalid interruption diagnostic event: {e}");
+            return;
+        }
+    };
+    if let Err(e) = crate::db::insert_event(pool, &event).await {
+        tracing::warn!(trajectory_id = %trajectory_id, "failed to persist interruption diagnostic: {e}");
+    }
+}
+
+/// Pure gate + request builder for the interruption diagnostic. Returns None
+/// unless the trajectory ended on a user message while the trailing judge
+/// verdict said `accomplished`.
+fn interruption_diagnostic_request(
+    trajectory_id: Uuid,
+    first_event: &AgentEvent,
+    source_events: &[AgentEvent],
+    boundary_reason: Option<crate::trajectory::BoundaryReason>,
+) -> Option<crate::state::AppendEventRequest> {
+    if boundary_reason != Some(crate::trajectory::BoundaryReason::NewUserMessage) {
+        return None;
+    }
+    let trailing_judgment = source_events
+        .iter()
+        .rev()
+        .find(|event| event.event_type == "typesafe_post_turn_judgment")?;
+    let metadata = &trailing_judgment.metadata;
+    if metadata.get("request_accomplished").and_then(|v| v.as_str()) != Some("accomplished") {
+        return None;
+    }
+    Some(crate::state::AppendEventRequest {
+        session_id: first_event.session_id.clone(),
+        repo: first_event.repo.clone(),
+        actor: Some("orchestrator".to_string()),
+        event_type: "trajectory_interruption_diagnostic".to_string(),
+        summary: "judge said accomplished but user sent a new message mid-trajectory".to_string(),
+        evidence: None,
+        metadata: Some(serde_json::json!({
+            "judge_verdict": "accomplished",
+            "judge_turn_outcome": metadata.get("turn_outcome"),
+            "judge_probability": metadata.get("request_accomplished_probability"),
+            "boundary_reason": "new_user_message",
+            "final_status": "abandoned",
+        })),
+        correlation_id: Some(trajectory_id),
+        parent_event_id: None,
+        trajectory_id: Some(trajectory_id),
+        attempt_index: trailing_judgment.attempt_index,
+        event_role: Some("judgment".to_string()),
+        task: None,
+        error_type: None,
+        error_description: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(event_type: &str, metadata: serde_json::Value) -> AgentEvent {
+        AgentEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: "sess-1".to_string(),
+            repo: "repo-1".to_string(),
+            actor: "agent".to_string(),
+            event_type: event_type.to_string(),
+            summary: String::new(),
+            evidence: None,
+            metadata,
+            correlation_id: None,
+            parent_event_id: None,
+            trajectory_id: None,
+            attempt_index: Some(1),
+            event_role: None,
+            created_at: chrono::Utc::now(),
+            summary_level: 0,
+        }
+    }
+
+    #[test]
+    fn diagnostic_fires_when_accomplished_and_new_user_message() {
+        let trajectory_id = Uuid::new_v4();
+        let events = vec![
+            event("user_message", json!({})),
+            event(
+                "typesafe_post_turn_judgment",
+                json!({"request_accomplished": "accomplished", "turn_outcome": "answered_question"}),
+            ),
+        ];
+        let req = interruption_diagnostic_request(
+            trajectory_id,
+            &events[0],
+            &events,
+            Some(crate::trajectory::BoundaryReason::NewUserMessage),
+        );
+        let req = req.expect("diagnostic should fire");
+        assert_eq!(req.event_type, "trajectory_interruption_diagnostic");
+        assert_eq!(req.trajectory_id, Some(trajectory_id));
+        assert_eq!(req.event_role.as_deref(), Some("judgment"));
+        let metadata = req.metadata.expect("metadata");
+        assert_eq!(metadata["judge_verdict"], "accomplished");
+        assert_eq!(metadata["boundary_reason"], "new_user_message");
+    }
+
+    #[test]
+    fn diagnostic_silent_when_not_accomplished() {
+        let trajectory_id = Uuid::new_v4();
+        let events = vec![event(
+            "typesafe_post_turn_judgment",
+            json!({"request_accomplished": "not_accomplished", "turn_outcome": "errored"}),
+        )];
+        let req = interruption_diagnostic_request(
+            trajectory_id,
+            &events[0],
+            &events,
+            Some(crate::trajectory::BoundaryReason::NewUserMessage),
+        );
+        assert!(req.is_none());
+    }
+
+    #[test]
+    fn diagnostic_silent_on_idle_timeout_boundary() {
+        let trajectory_id = Uuid::new_v4();
+        let events = vec![event(
+            "typesafe_post_turn_judgment",
+            json!({"request_accomplished": "accomplished"}),
+        )];
+        let req = interruption_diagnostic_request(
+            trajectory_id,
+            &events[0],
+            &events,
+            Some(crate::trajectory::BoundaryReason::IdleTimeout),
+        );
+        assert!(req.is_none());
+    }
+
+    #[test]
+    fn diagnostic_silent_without_judgment() {
+        let trajectory_id = Uuid::new_v4();
+        let events = vec![event("user_message", json!({}))];
+        let req = interruption_diagnostic_request(
+            trajectory_id,
+            &events[0],
+            &events,
+            Some(crate::trajectory::BoundaryReason::NewUserMessage),
+        );
+        assert!(req.is_none());
+    }
+
+    #[test]
+    fn diagnostic_uses_trailing_judgment_only() {
+        let trajectory_id = Uuid::new_v4();
+        let events = vec![
+            event(
+                "typesafe_post_turn_judgment",
+                json!({"request_accomplished": "accomplished"}),
+            ),
+            event(
+                "typesafe_post_turn_judgment",
+                json!({"request_accomplished": "not_accomplished"}),
+            ),
+        ];
+        let req = interruption_diagnostic_request(
+            trajectory_id,
+            &events[0],
+            &events,
+            Some(crate::trajectory::BoundaryReason::NewUserMessage),
+        );
+        assert!(req.is_none(), "trailing verdict is not_accomplished");
+    }
 }
