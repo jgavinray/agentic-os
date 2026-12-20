@@ -322,8 +322,6 @@ pub fn build_trajectory_review_state(
     user_messages: &[String],
     assistant_responses: &[String],
     tool_outputs: &[String],
-    final_status: &str,
-    success: bool,
     total_tool_calls: i64,
     total_validations: i64,
     models_used: &[String],
@@ -344,6 +342,11 @@ pub fn build_trajectory_review_state(
         .iter()
         .map(|t| redact_and_truncate(t, MAX_POST_USER_CHARS))
         .collect();
+    // Deliberately NO final_status / success here: since L0.2 those are
+    // derived from the trailing post-turn judge verdict, and feeding the
+    // judge's answer into the critic that exists to independently verify it
+    // would make the calibration check circular. The critic judges from
+    // work_evidence alone.
     json!({
         "original_request": redact_and_truncate(original_request, MAX_POST_USER_CHARS),
         "user_messages": bounded_user,
@@ -355,8 +358,6 @@ pub fn build_trajectory_review_state(
             "models_used": models_used,
             "files_touched": files_touched,
         },
-        "final_status": final_status,
-        "success": success,
     })
 }
 

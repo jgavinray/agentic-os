@@ -464,8 +464,6 @@ impl TypeSafeJudge {
             &ctx.user_messages,
             &ctx.assistant_responses,
             &ctx.tool_outputs,
-            &ctx.final_status,
-            ctx.success,
             ctx.total_tool_calls,
             ctx.total_validations,
             &ctx.models_used,
