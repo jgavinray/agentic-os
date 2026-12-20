@@ -114,8 +114,6 @@ fn spawn_trajectory_review(
         user_messages,
         assistant_responses,
         tool_outputs,
-        final_status: summary.final_status.as_str().to_string(),
-        success: summary.success,
         total_tool_calls: summary.total_tool_calls,
         total_validations: summary.total_validations,
         models_used: summary.models_used.clone(),
