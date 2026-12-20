@@ -35,6 +35,12 @@ pub struct TrajectorySignals {
     pub failed_escalation: bool,
     /// Optional most recent failure signature for logging/metadata.
     pub last_failure_signature: Option<String>,
+    /// Trailing consecutive post-turn judgments where the judge answered
+    /// `request_accomplished = "not_accomplished"`. Reset by any `accomplished`
+    /// or `partial` judgment. Drives effort bump / tier escalation in
+    /// `evaluate_escalation`.
+    #[serde(default)]
+    pub not_accomplished_streak: u32,
 }
 
 impl TrajectorySignals {
@@ -292,6 +298,23 @@ pub fn evaluate_escalation(
             escalated = true;
             reasons.push("typesafe_unverified_completion_critic");
         }
+    }
+
+    if signals.not_accomplished_streak >= 2 {
+        let next_role = role.escalate();
+        if next_role != role {
+            role = next_role;
+            break_sticky_affinity = true;
+        }
+        if effort < ReasoningEffort::High {
+            effort = ReasoningEffort::High;
+        }
+        escalated = true;
+        reasons.push("not_accomplished_streak_tier_escalation");
+    } else if signals.not_accomplished_streak == 1 {
+        effort = effort.bump();
+        escalated = true;
+        reasons.push("not_accomplished_streak_effort_bump");
     }
 
     reasons.dedup();

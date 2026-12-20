@@ -378,49 +378,57 @@ fn spawn_typesafe_post_turn_evaluation(
             return;
         };
 
-        if decision.flag_unverified_completion {
-            if let Some(sid) = session_id {
-                let summary = format!(
+        if let Some(sid) = session_id {
+            let summary = if decision.flag_unverified_completion {
+                format!(
                     "typesafe post-turn flagged unverified completion claim (p={:.2}, outcome={})",
                     decision.unverified_completion_claim.unwrap_or(0.0),
                     decision.turn_outcome.as_deref().unwrap_or("unknown"),
-                );
-                let req = AppendEventRequest {
-                    session_id: sid,
-                    repo: repo.clone(),
-                    actor: Some("orchestrator".to_string()),
-                    event_type: "typesafe_post_turn_judgment".to_string(),
-                    summary,
-                    evidence: None,
-                    metadata: Some(serde_json::json!({
-                        "turn_outcome": decision.turn_outcome,
-                        "verification_passed": decision.verification_passed,
-                        "unverified_completion_claim": decision.unverified_completion_claim,
-                        "flag_unverified_completion": true,
-                        "escalated": escalated,
-                    })),
-                    correlation_id: trajectory_id.or(correlation_id),
-                    parent_event_id: request_event_id,
-                    trajectory_id,
-                    attempt_index: trajectory.map(|t| t.attempt_index),
-                    event_role: None,
-                    task: None,
-                    error_type: None,
-                    error_description: None,
-                };
-                if let Err(e) = db::append_event_from_request(
-                    &state.pool,
-                    state.embedder.as_deref(),
-                    state.qdrant_url.as_deref(),
-                    &req,
                 )
-                .await
-                {
-                    tracing::warn!(
-                        repo,
-                        "failed to persist typesafe_post_turn_judgment event: {e}"
-                    );
-                }
+            } else {
+                format!(
+                    "typesafe post-turn judgment (outcome={}, accomplished={})",
+                    decision.turn_outcome.as_deref().unwrap_or("unknown"),
+                    decision.request_accomplished.as_deref().unwrap_or("unjudged"),
+                )
+            };
+            let req = AppendEventRequest {
+                session_id: sid,
+                repo: repo.clone(),
+                actor: Some("orchestrator".to_string()),
+                event_type: "typesafe_post_turn_judgment".to_string(),
+                summary,
+                evidence: None,
+                metadata: Some(serde_json::json!({
+                    "turn_outcome": decision.turn_outcome,
+                    "verification_passed": decision.verification_passed,
+                    "unverified_completion_claim": decision.unverified_completion_claim,
+                    "flag_unverified_completion": decision.flag_unverified_completion,
+                    "request_accomplished": decision.request_accomplished,
+                    "request_accomplished_probability": decision.request_accomplished_probability,
+                    "escalated": escalated,
+                })),
+                correlation_id: trajectory_id.or(correlation_id),
+                parent_event_id: request_event_id,
+                trajectory_id,
+                attempt_index: trajectory.map(|t| t.attempt_index),
+                event_role: None,
+                task: None,
+                error_type: None,
+                error_description: None,
+            };
+            if let Err(e) = db::append_event_from_request(
+                &state.pool,
+                state.embedder.as_deref(),
+                state.qdrant_url.as_deref(),
+                &req,
+            )
+            .await
+            {
+                tracing::warn!(
+                    repo,
+                    "failed to persist typesafe_post_turn_judgment event: {e}"
+                );
             }
         }
     });

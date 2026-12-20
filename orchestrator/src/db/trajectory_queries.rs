@@ -218,7 +218,7 @@ pub async fn recent_trajectory_signals(
                        'typesafe_post_turn_judgment'
                    )
                  ORDER BY created_at DESC, id DESC
-                 LIMIT 48",
+                 LIMIT 96",
                 &[&sid],
             )
             .await?
@@ -239,7 +239,7 @@ pub async fn recent_trajectory_signals(
                        'typesafe_post_turn_judgment'
                    )
                  ORDER BY created_at DESC, id DESC
-                 LIMIT 48",
+                 LIMIT 96",
                 &[&tid],
             )
             .await?
@@ -274,6 +274,8 @@ pub(crate) fn parse_trajectory_signals(
     let mut failed_escalation_open = true;
     let mut signals_failed_escalation = false;
     let mut last_failure_signature: Option<String> = None;
+    let mut not_accomplished_streak: u32 = 0;
+    let mut accomplished_streak_open = true;
 
     for (event_type, metadata) in events {
         if event_type == "tool_authorization_decision" {
@@ -339,6 +341,19 @@ pub(crate) fn parse_trajectory_signals(
                     unverified_claim_open = false;
                 }
             }
+            if accomplished_streak_open {
+                let acc = metadata
+                    .get("request_accomplished")
+                    .or_else(|| metadata.pointer("/payload/request_accomplished"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if acc == "not_accomplished" {
+                    not_accomplished_streak = not_accomplished_streak.saturating_add(1);
+                } else {
+                    accomplished_streak_open = false;
+                    not_accomplished_streak = 0;
+                }
+            }
             continue;
         }
 
@@ -399,6 +414,7 @@ pub(crate) fn parse_trajectory_signals(
         judge_signals,
         failed_escalation: signals_failed_escalation,
         last_failure_signature,
+        not_accomplished_streak,
     }
 }
 
@@ -548,5 +564,67 @@ mod tests {
         ];
         let after = parse_trajectory_signals(&cleared);
         assert!(after.judge_signals.is_none());
+    }
+
+    #[test]
+    fn not_accomplished_streak_counts_consecutive_not_accomplished() {
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"request_accomplished": "not_accomplished"}),
+            ),
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"request_accomplished": "not_accomplished"}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.not_accomplished_streak, 2);
+    }
+
+    #[test]
+    fn not_accomplished_streak_resets_on_accomplished() {
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"request_accomplished": "not_accomplished"}),
+            ),
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"request_accomplished": "not_accomplished"}),
+            ),
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"request_accomplished": "accomplished"}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.not_accomplished_streak, 0);
+    }
+
+    #[test]
+    fn not_accomplished_streak_resets_on_partial() {
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"request_accomplished": "not_accomplished"}),
+            ),
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"request_accomplished": "partial"}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.not_accomplished_streak, 0);
+    }
+
+    #[test]
+    fn not_accomplished_streak_zero_when_field_absent() {
+        let events = vec![(
+            "typesafe_post_turn_judgment".to_string(),
+            json!({"turn_outcome": "completed_task"}),
+        )];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.not_accomplished_streak, 0);
     }
 }
