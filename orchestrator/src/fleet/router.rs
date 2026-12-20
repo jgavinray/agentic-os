@@ -336,8 +336,29 @@ impl FleetRouter {
             evaluate_escalation(base_role, req.base_effort, req.signals, &matched_profiles);
 
         // 1. Explicit backend override via header (`x-agent-backend`) or exact backend id / model name / alias.
+        // Admission control applies to pins too (external review item 5): a
+        // pinned backend at its concurrency cap returns Capacity so the caller
+        // can 429 instead of queueing behind a full backend. Use
+        // `is_healthy`-checked auto routing if you need a fallback instead.
+        let capacity_error = |backends: Vec<String>| {
+            let retry_after_secs = backends
+                .iter()
+                .filter_map(|id| enabled.iter().find(|b| &b.id == id))
+                .map(|b| req.load.wait_seconds(&b.id, &self.tuning))
+                .fold(f64::INFINITY, f64::min)
+                .ceil()
+                .max(1.0) as u64;
+            KvGuardError::Capacity(CapacityExhausted {
+                role_backends: backends,
+                retry_after_secs,
+            })
+        };
         if let Some(explicit_id) = req.explicit_backend_id {
             if let Some(backend) = enabled.iter().copied().find(|b| b.id == explicit_id) {
+                let count = in_flight.get(&backend.id).copied().unwrap_or(0);
+                if backend.at_capacity(count) {
+                    return Err(capacity_error(vec![backend.id.clone()]));
+                }
                 return self.finalize_target(
                     backend,
                     &enabled,
@@ -363,6 +384,10 @@ impl FleetRouter {
                         && backend_supports_endpoint(b, req.is_anthropic_endpoint)
                 }) {
                     if !escalation.break_sticky_affinity {
+                        let count = in_flight.get(&backend.id).copied().unwrap_or(0);
+                        if backend.at_capacity(count) {
+                            return Err(capacity_error(vec![backend.id.clone()]));
+                        }
                         return self.finalize_target(
                             backend,
                             &enabled,
@@ -394,6 +419,12 @@ impl FleetRouter {
         let mut chosen: Option<&BackendConfig> = None;
         let mut busy_spillover = false;
         let mut selected_score_seconds: Option<f64> = None;
+        // Why candidates were excluded, so a None result can be attributed:
+        // capacity exhaustion (429 + Retry-After is actionable) vs unhealthy
+        // (circuit open) or KV-guard no-fit (retrying won't help) — external
+        // review: don't mask outages behind a capacity 429.
+        let mut capacity_blocked: Vec<String> = Vec::new();
+        let mut unhealthy_or_unfit: Vec<String> = Vec::new();
 
         for role in escalation.role.fallback_order() {
             if escalation.break_sticky_affinity
@@ -407,11 +438,23 @@ impl FleetRouter {
                 .iter()
                 .copied()
                 .filter(|backend| {
-                    backend.roles.contains(role)
-                        && self.is_healthy(&backend.id)
+                    if !backend.roles.contains(role) {
+                        return false;
+                    }
+                    if self.is_healthy(&backend.id)
                         && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
                         && backend_fits_prompt(backend, estimated_tokens)
-                        && !backend.at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0))
+                    {
+                        if backend.at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0)) {
+                            capacity_blocked.push(backend.id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        unhealthy_or_unfit.push(backend.id.clone());
+                        false
+                    }
                 })
                 .collect();
             if candidates.is_empty() {
@@ -549,24 +592,29 @@ impl FleetRouter {
 
         let Some(backend) = chosen else {
             // External review item 5: every suitable backend is at its
-            // concurrency cap. Report the role's backends and a Retry-After
-            // derived from the least-loaded one's estimated wait, so the
-            // caller can admit via a bounded queue or 429 instead of piling
-            // onto a full backend.
-            let role_backends: Vec<String> = enabled
+            // concurrency cap → Capacity (429 + Retry-After is actionable).
+            // But when NO backend was excluded by capacity — the fleet is
+            // unhealthy (circuit open) or the prompt fits no KV guard — a
+            // capacity 429 would mislead the client into retrying a request
+            // that can never succeed. Fall through to Ok(None) (the caller's
+            // no-fleet path) and log the real reason.
+            if capacity_blocked.is_empty() {
+                tracing::warn!(
+                    role = escalation.role.as_str(),
+                    excluded = ?unhealthy_or_unfit,
+                    "no fleet backend available: all unhealthy or prompt exceeds KV guard"
+                );
+                return Ok(None);
+            }
+            let retry_after_secs = capacity_blocked
                 .iter()
-                .filter(|b| b.roles.contains(&escalation.role))
-                .map(|b| b.id.clone())
-                .collect();
-            let retry_after_secs = enabled
-                .iter()
-                .filter(|b| b.roles.contains(&escalation.role))
+                .filter_map(|id| enabled.iter().find(|b| &b.id == id))
                 .map(|b| req.load.wait_seconds(&b.id, &self.tuning))
                 .fold(f64::INFINITY, f64::min)
                 .ceil()
                 .max(1.0) as u64;
             return Err(KvGuardError::Capacity(CapacityExhausted {
-                role_backends,
+                role_backends: capacity_blocked,
                 retry_after_secs,
             }));
         };
