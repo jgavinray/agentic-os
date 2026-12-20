@@ -342,16 +342,27 @@ pub(crate) fn parse_trajectory_signals(
                 }
             }
             if accomplished_streak_open {
-                let acc = metadata
-                    .get("request_accomplished")
-                    .or_else(|| metadata.pointer("/payload/request_accomplished"))
+                let outcome = metadata
+                    .get("turn_outcome")
+                    .or_else(|| metadata.pointer("/payload/turn_outcome"))
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                if acc == "not_accomplished" {
-                    not_accomplished_streak = not_accomplished_streak.saturating_add(1);
-                } else {
-                    accomplished_streak_open = false;
-                    not_accomplished_streak = 0;
+                let is_terminal = matches!(
+                    outcome,
+                    "completed_task" | "answered_question" | "stalled" | "errored"
+                );
+                if is_terminal {
+                    let acc = metadata
+                        .get("request_accomplished")
+                        .or_else(|| metadata.pointer("/payload/request_accomplished"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if acc == "not_accomplished" {
+                        not_accomplished_streak = not_accomplished_streak.saturating_add(1);
+                    } else {
+                        accomplished_streak_open = false;
+                        not_accomplished_streak = 0;
+                    }
                 }
             }
             continue;
@@ -568,14 +579,15 @@ mod tests {
 
     #[test]
     fn not_accomplished_streak_counts_consecutive_not_accomplished() {
+        // Events are newest-first (ORDER BY created_at DESC).
         let events = vec![
             (
                 "typesafe_post_turn_judgment".to_string(),
-                json!({"request_accomplished": "not_accomplished"}),
+                json!({"turn_outcome": "completed_task", "request_accomplished": "not_accomplished"}),
             ),
             (
                 "typesafe_post_turn_judgment".to_string(),
-                json!({"request_accomplished": "not_accomplished"}),
+                json!({"turn_outcome": "completed_task", "request_accomplished": "not_accomplished"}),
             ),
         ];
         let signals = parse_trajectory_signals(&events);
@@ -584,18 +596,19 @@ mod tests {
 
     #[test]
     fn not_accomplished_streak_resets_on_accomplished() {
+        // Newest-first: accomplished (newest) resets the streak.
         let events = vec![
             (
                 "typesafe_post_turn_judgment".to_string(),
-                json!({"request_accomplished": "not_accomplished"}),
+                json!({"turn_outcome": "completed_task", "request_accomplished": "accomplished"}),
             ),
             (
                 "typesafe_post_turn_judgment".to_string(),
-                json!({"request_accomplished": "not_accomplished"}),
+                json!({"turn_outcome": "completed_task", "request_accomplished": "not_accomplished"}),
             ),
             (
                 "typesafe_post_turn_judgment".to_string(),
-                json!({"request_accomplished": "accomplished"}),
+                json!({"turn_outcome": "completed_task", "request_accomplished": "not_accomplished"}),
             ),
         ];
         let signals = parse_trajectory_signals(&events);
@@ -604,14 +617,32 @@ mod tests {
 
     #[test]
     fn not_accomplished_streak_resets_on_partial() {
+        // Newest-first: partial (newest) resets the streak.
         let events = vec![
             (
                 "typesafe_post_turn_judgment".to_string(),
-                json!({"request_accomplished": "not_accomplished"}),
+                json!({"turn_outcome": "completed_task", "request_accomplished": "partial"}),
             ),
             (
                 "typesafe_post_turn_judgment".to_string(),
-                json!({"request_accomplished": "partial"}),
+                json!({"turn_outcome": "completed_task", "request_accomplished": "not_accomplished"}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.not_accomplished_streak, 0);
+    }
+
+    #[test]
+    fn not_accomplished_streak_ignores_intermediate_tool_hop() {
+        // intermediate_tool_hop turns are non-terminal and must not count.
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"turn_outcome": "intermediate_tool_hop", "request_accomplished": "not_accomplished"}),
+            ),
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"turn_outcome": "intermediate_tool_hop", "request_accomplished": "not_accomplished"}),
             ),
         ];
         let signals = parse_trajectory_signals(&events);
