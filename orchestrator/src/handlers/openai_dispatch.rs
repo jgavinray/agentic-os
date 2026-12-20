@@ -58,7 +58,12 @@ pub(crate) async fn handle_openai_non_streaming(
                 .chars()
                 .take(500)
                 .collect();
-            let tool_results = crate::execution_feedback::tool_results_from_value(&val);
+            // Tool results live in the incoming request's messages (role=tool),
+            // never in the upstream response, which only carries tool_calls.
+            let tool_results = crate::execution_feedback::tool_results_from_value(&req)
+                .is_empty()
+                .then(|| crate::execution_feedback::tool_results_from_value(&val))
+                .unwrap_or_else(|| crate::execution_feedback::tool_results_from_value(&req));
 
             if let (Some(session_id), Some(trajectory)) = (session_id.as_deref(), trajectory) {
                 persist_openai_trajectory_response(
