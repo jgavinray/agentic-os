@@ -9,6 +9,8 @@ pub async fn emit_trajectory_result_once(
     qdrant_url: Option<&str>,
     trajectory_id: Uuid,
     boundary_reason: Option<crate::trajectory::BoundaryReason>,
+    judge: Option<&crate::typesafe_judge::TypeSafeJudge>,
+    capture_pool: Option<&deadpool_postgres::Pool>,
 ) -> Result<bool, anyhow::Error> {
     let events = crate::db_trajectory::get_trajectory(pool, trajectory_id).await?;
     let source_events: Vec<_> = events
@@ -44,7 +46,93 @@ pub async fn emit_trajectory_result_once(
                 });
         }
     }
+    if inserted {
+        spawn_trajectory_review(judge, capture_pool, trajectory_id, &first_event, &source_events, &summary);
+    }
     Ok(inserted)
+}
+
+/// Fire-and-forget whole-trajectory review (L2.1 / arXiv L3): one
+/// independent-context judgment per completed trajectory. Runs inline in the
+/// caller's background task; the caller is already off the request path.
+fn spawn_trajectory_review(
+    judge: Option<&crate::typesafe_judge::TypeSafeJudge>,
+    capture_pool: Option<&deadpool_postgres::Pool>,
+    trajectory_id: Uuid,
+    first_event: &AgentEvent,
+    source_events: &[AgentEvent],
+    summary: &crate::trajectory::TrajectoryResultSummary,
+) {
+    let Some(judge) = judge else {
+        return;
+    };
+    // Only review trajectories that claimed progress; idle-timeout empties
+    // and single-message sessions carry no reviewable work.
+    if summary.total_model_calls == 0 {
+        return;
+    }
+    let mut original_request: Option<String> = None;
+    let mut user_messages: Vec<String> = Vec::new();
+    let mut assistant_responses: Vec<String> = Vec::new();
+    let mut tool_outputs: Vec<String> = Vec::new();
+    for event in source_events {
+        match event.event_type.as_str() {
+            "user_message" => {
+                let content = event
+                    .metadata
+                    .get("payload")
+                    .and_then(|p| p.get("content"))
+                    .and_then(|c| c.as_str())
+                    .or_else(|| event.summary.is_empty().then(|| event.summary.as_str()))
+                    .unwrap_or(&event.summary);
+                if original_request.is_none() {
+                    original_request = Some(content.to_string());
+                }
+                user_messages.push(content.to_string());
+            }
+            "assistant_message" => assistant_responses.push(event.summary.clone()),
+            "tool_result" => tool_outputs.push(event.summary.clone()),
+            _ => {}
+        }
+    }
+    let Some(original_request) = original_request else {
+        return;
+    };
+    let ctx = crate::typesafe_judge::TrajectoryReviewContext {
+        trajectory_id,
+        session_id: Some(first_event.session_id.clone()),
+        repo: first_event.repo.clone(),
+        original_request,
+        user_messages,
+        assistant_responses,
+        tool_outputs,
+        final_status: summary.final_status.as_str().to_string(),
+        success: summary.success,
+        total_tool_calls: summary.total_tool_calls,
+        total_validations: summary.total_validations,
+        models_used: summary.models_used.clone(),
+        files_touched: summary.files_touched.clone(),
+    };
+    let judge = judge.clone();
+    let capture_pool = capture_pool.cloned();
+    tokio::spawn(async move {
+        match judge
+            .evaluate_trajectory_review(capture_pool.as_ref(), ctx)
+            .await
+        {
+            Ok(decision) => {
+                tracing::info!(
+                    trajectory_id = %trajectory_id,
+                    task_accomplished = ?decision.task_accomplished,
+                    evidence_quality = ?decision.evidence_quality,
+                    "trajectory review completed"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(trajectory_id = %trajectory_id, "trajectory review failed: {e}");
+            }
+        }
+    });
 }
 
 async fn insert_trajectory_result_event(

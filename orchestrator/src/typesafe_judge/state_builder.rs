@@ -314,6 +314,52 @@ pub fn build_post_turn_state(
     })
 }
 
+/// Whole-trajectory review state (L2.1): the original request, bounded work
+/// evidence, and the final status. Deliberately excludes per-turn judge
+/// verdicts so the review stays independent of the turn-level judge.
+pub fn build_trajectory_review_state(
+    original_request: &str,
+    user_messages: &[String],
+    assistant_responses: &[String],
+    tool_outputs: &[String],
+    final_status: &str,
+    success: bool,
+    total_tool_calls: i64,
+    total_validations: i64,
+    models_used: &[String],
+    files_touched: &[String],
+) -> Value {
+    let start = tool_outputs.len().saturating_sub(MAX_RECENT_TOOL_OUTPUTS * 2);
+    let bounded_tools: Vec<String> = tool_outputs[start..]
+        .iter()
+        .map(|t| redact_and_truncate(t, MAX_TOOL_OUTPUT_CHARS))
+        .collect();
+    let assistant_start = assistant_responses.len().saturating_sub(3);
+    let bounded_assistant: Vec<String> = assistant_responses[assistant_start..]
+        .iter()
+        .map(|t| redact_and_truncate(t, MAX_POST_ASSISTANT_CHARS))
+        .collect();
+    let user_start = user_messages.len().saturating_sub(3);
+    let bounded_user: Vec<String> = user_messages[user_start..]
+        .iter()
+        .map(|t| redact_and_truncate(t, MAX_POST_USER_CHARS))
+        .collect();
+    json!({
+        "original_request": redact_and_truncate(original_request, MAX_POST_USER_CHARS),
+        "user_messages": bounded_user,
+        "assistant_responses": bounded_assistant,
+        "work_evidence": {
+            "tool_outputs": bounded_tools,
+            "total_tool_calls": total_tool_calls,
+            "total_validations": total_validations,
+            "models_used": models_used,
+            "files_touched": files_touched,
+        },
+        "final_status": final_status,
+        "success": success,
+    })
+}
+
 pub fn extract_reasoning_tail_from_sse(raw: &str, is_anthropic: bool, max_chars: usize) -> String {
     let mut reasoning = String::new();
     for line in raw.lines() {
