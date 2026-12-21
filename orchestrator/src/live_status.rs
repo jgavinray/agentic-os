@@ -90,6 +90,13 @@ pub struct LiveStatusHub {
     /// (uncached prompt) and decode (expected output). Added at dispatch,
     /// subtracted at completion — the time-based load signal for routing.
     queued_tokens: Arc<RwLock<HashMap<String, (f64, f64)>>>,
+    /// Reservations held between routing resolve and begin_request: a slot
+    /// claimed synchronously at resolve time so a simultaneous burst cannot
+    /// all resolve against the same stale in-flight count and overshoot the
+    /// per-backend cap (check-then-act gap). Released by begin_request
+    /// (which takes over the slot) or by the reservation guard's Drop on
+    /// early-return paths.
+    reservations: Arc<RwLock<HashMap<Uuid, String>>>,
 }
 
 /// Typical decode speed until a backend's own is learned (tokens/sec).
@@ -111,6 +118,7 @@ impl LiveStatusHub {
             prefill_rates: Arc::new(RwLock::new(HashMap::new())),
             decode_rates: Arc::new(RwLock::new(HashMap::new())),
             queued_tokens: Arc::new(RwLock::new(HashMap::new())),
+            reservations: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -346,7 +354,29 @@ impl LiveStatusHub {
                 }
             }
         }
+        // Reservations claimed at resolve time count as in-flight so a
+        // simultaneous burst sees them and respects the cap.
+        if let Ok(reservations) = self.reservations.read() {
+            for backend_id in reservations.values() {
+                *counts.entry(backend_id.clone()).or_insert(0) += 1;
+            }
+        }
         counts
+    }
+
+    /// Claim a concurrency slot for `backend_id` at routing time, before any
+    /// await between resolve and dispatch. The returned guard releases the
+    /// slot on Drop unless `begin_request` takes it over.
+    pub fn reserve_slot(&self, backend_id: &str) -> SlotReservation {
+        let id = Uuid::new_v4();
+        if let Ok(mut reservations) = self.reservations.write() {
+            reservations.insert(id, backend_id.to_string());
+        }
+        SlotReservation {
+            hub: self.clone(),
+            id,
+            taken_over: false,
+        }
     }
 
     /// Record a dispatch: add this request's estimated prefill (uncached
@@ -472,6 +502,39 @@ impl LiveStatusHub {
             active_count: active_requests.len(),
             active_requests,
             recent_events,
+        }
+    }
+}
+
+/// A concurrency slot claimed at routing time. Released on Drop unless
+/// `begin_request` takes it over (which transfers the slot into the active
+/// request entry).
+pub struct SlotReservation {
+    hub: LiveStatusHub,
+    id: Uuid,
+    taken_over: bool,
+}
+
+impl SlotReservation {
+    /// Release the reservation because begin_request's active entry now
+    /// counts as in-flight. Removes it from the map so it is not double
+    /// counted, and marks it taken over so Drop does not remove it again.
+    pub fn take_over(&mut self) {
+        if !self.taken_over {
+            self.taken_over = true;
+            if let Ok(mut reservations) = self.hub.reservations.write() {
+                reservations.remove(&self.id);
+            }
+        }
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if !self.taken_over {
+            if let Ok(mut reservations) = self.hub.reservations.write() {
+                reservations.remove(&self.id);
+            }
         }
     }
 }
@@ -1253,6 +1316,31 @@ pub fn should_emit_reasoning_status(headers: &HeaderMap, default_enabled: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservations_count_as_in_flight_and_release_on_drop() {
+        // Check-then-act fix: a slot reserved at resolve time must be visible
+        // to other requests' in_flight_counts before begin_request runs.
+        let hub = LiveStatusHub::new();
+        assert_eq!(hub.in_flight_counts().get("backend-a").copied(), None);
+
+        let reservation = hub.reserve_slot("backend-a");
+        assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(1));
+
+        // A second reservation on the same backend stacks (burst visibility).
+        let second = hub.reserve_slot("backend-a");
+        assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(2));
+
+        // Take-over (begin_request) removes the reservation from the map —
+        // the active entry replaces it, no double count.
+        let mut second = second;
+        second.take_over();
+        assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(1));
+
+        // Drop releases the remaining slot.
+        drop(reservation);
+        assert_eq!(hub.in_flight_counts().get("backend-a").copied(), None);
+    }
 
     #[test]
     fn strip_agentic_status_removes_injected_preamble_preserving_real_reasoning() {

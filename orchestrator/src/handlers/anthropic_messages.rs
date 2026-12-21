@@ -241,6 +241,16 @@ pub async fn messages(
         }
     };
 
+    // Claim a concurrency slot synchronously at resolve time (check-then-act
+    // fix): begin_request runs much later, after context packing and other
+    // awaits, so without this a simultaneous burst all resolves against the
+    // same stale in-flight count and overshoots the per-backend cap. The
+    // guard releases the slot on Drop unless begin_request takes it over.
+    let mut slot_reservation = match fleet_target.as_ref() {
+        Some(target) => Some(state.live_status.reserve_slot(&target.backend.id)),
+        None => None,
+    };
+
     let (route, upstream_endpoint, effective_prefix_mode, sanitize_for_litellm, fleet_metadata) =
         if let Some(target) = fleet_target.as_ref() {
             let route = crate::litellm::RouteSelection {
@@ -552,6 +562,11 @@ pub async fn messages(
                 .live_status
                 .seed_prefill_rate(&target.backend.id, rate);
         }
+    }
+    // begin_request inserts the active entry (which counts as in-flight);
+    // the reservation is now redundant, so release it.
+    if let Some(reservation) = slot_reservation.as_mut() {
+        reservation.take_over();
     }
     let live_guard = state.live_status.begin_request(
         &repo,
