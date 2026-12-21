@@ -446,13 +446,19 @@ impl FleetRouter {
                         && backend_fits_prompt(backend, estimated_tokens)
                     {
                         if backend.at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0)) {
-                            capacity_blocked.push(backend.id.clone());
+                            // A multi-role backend is visited once per role in
+                            // the fallback chain; record it once.
+                            if !capacity_blocked.contains(&backend.id) {
+                                capacity_blocked.push(backend.id.clone());
+                            }
                             false
                         } else {
                             true
                         }
-                    } else {
+                    } else if !unhealthy_or_unfit.contains(&backend.id) {
                         unhealthy_or_unfit.push(backend.id.clone());
+                        false
+                    } else {
                         false
                     }
                 })

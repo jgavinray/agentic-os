@@ -1335,9 +1335,23 @@ fn capacity_exhausted_role_returns_error_not_last_resort_backend() {
     match err {
         KvGuardError::Capacity(cap) => {
             // Every backend was capacity-blocked (the Coder role's fallback
-            // chain tried Coder -> Agent -> Fast and found no headroom).
-            assert!(cap.role_backends.contains(&"deepseek-v41-flash".to_string()));
-            assert_eq!(cap.role_backends.len(), 4);
+            // chain Coder -> Agent -> Subagent -> Critic -> Fast found no
+            // headroom). Multi-role backends (qwen38-flash fast+subagent,
+            // deepseek agent+critic) must appear ONCE despite being visited
+            // per role — no duplicates in the 429 payload.
+            let mut ids = cap.role_backends.clone();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), cap.role_backends.len(), "duplicate backend ids in role_backends: {cap:?}");
+            assert_eq!(
+                ids,
+                vec![
+                    "deepseek-v41-flash".to_string(),
+                    "glm53".to_string(),
+                    "glm53-flash".to_string(),
+                    "qwen38-flash".to_string(),
+                ]
+            );
             assert!(cap.retry_after_secs >= 1);
         }
         other => panic!("expected Capacity error, got {other:?}"),
