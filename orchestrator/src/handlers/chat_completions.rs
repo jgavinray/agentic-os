@@ -245,9 +245,20 @@ pub async fn chat_completions(
     // fix): begin_request runs much later, after context packing and other
     // awaits, so without this a simultaneous burst all resolves against the
     // same stale in-flight count and overshoots the per-backend cap. The
-    // guard releases the slot on Drop unless begin_request takes it over.
+    // queued-token ledger is also claimed here (not in begin_request) so
+    // concurrent resolves see real load in load_snapshot(). The guard
+    // releases the slot and dequeues the tokens on Drop unless begin_request
+    // takes it over.
     let mut slot_reservation = match fleet_target.as_ref() {
-        Some(target) => Some(state.live_status.reserve_slot(&target.backend.id)),
+        Some(target) => {
+            let queued = (
+                target.estimated_prompt_tokens as f64,
+                crate::fleet::FleetRole::parse(&target.role.as_str())
+                    .map(|r| state.fleet.config().role_output_cap(&r))
+                    .unwrap_or(0) as f64,
+            );
+            Some(state.live_status.reserve_slot(&target.backend.id, queued))
+        }
         None => None,
     };
 
@@ -579,8 +590,13 @@ pub async fn chat_completions(
                 .seed_prefill_rate(&target.backend.id, rate);
         }
     }
-    // begin_request inserts the active entry (which counts as in-flight);
-    // the reservation is now redundant, so release it.
+    // The queued tokens were already ledgered at resolve time by
+    // reserve_slot; pass them through so begin_request stores them on the
+    // active entry for dequeue bookkeeping at finish (no re-queue).
+    let reserved_queued = slot_reservation
+        .as_ref()
+        .map(|r| r.queued())
+        .unwrap_or((0.0, 0.0));
     if let Some(reservation) = slot_reservation.as_mut() {
         reservation.take_over();
     }
@@ -595,14 +611,7 @@ pub async fn chat_completions(
         feedback_meta.escalated,
         feedback_meta.estimated_prompt_tokens,
         Some(route.selection_reason.clone()),
-        // Ledger this request's queued work against its backend so
-        // concurrent routing decisions score it (review items 2+5).
-        (
-            feedback_meta.estimated_prompt_tokens.unwrap_or(0) as f64,
-            crate::fleet::FleetRole::parse(&feedback_meta.role)
-                .map(|r| state.fleet.config().role_output_cap(&r))
-                .unwrap_or(0) as f64,
-        ),
+        reserved_queued,
     );
 
     if is_stream {

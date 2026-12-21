@@ -214,13 +214,10 @@ impl LiveStatusHub {
         if let Ok(mut active) = self.active.write() {
             active.insert(request_id, entry);
         }
-        // Ledger the queued work so concurrent routing decisions see it
-        // (time-based scoring, review items 2+5).
-        if queued.0 > 0.0 || queued.1 > 0.0 {
-            if let Some(bid) = backend_id.as_ref() {
-                self.queue_tokens(bid, queued.0 as usize, queued.1 as usize);
-            }
-        }
+        // NOTE: the queued tokens were already ledgered at resolve time by
+        // reserve_slot (so concurrent resolves see real load). begin_request
+        // only stores them on the active entry for dequeue bookkeeping at
+        // finish; it must NOT re-queue them.
         self.publish(LiveEvent {
             timestamp: Utc::now(),
             kind: "routed".to_string(),
@@ -365,16 +362,29 @@ impl LiveStatusHub {
     }
 
     /// Claim a concurrency slot for `backend_id` at routing time, before any
-    /// await between resolve and dispatch. The returned guard releases the
-    /// slot on Drop unless `begin_request` takes it over.
-    pub fn reserve_slot(&self, backend_id: &str) -> SlotReservation {
+    /// await between resolve and dispatch, and ledger this request's queued
+    /// work (prefill + decode tokens) against the backend so concurrent
+    /// resolves see real load in `load_snapshot()`. The returned guard
+    /// releases the slot and dequeues the tokens on Drop unless
+    /// `begin_request` takes it over (which transfers the tokens into the
+    /// active entry for dequeue bookkeeping without re-queueing).
+    pub fn reserve_slot(
+        &self,
+        backend_id: &str,
+        queued: (f64, f64),
+    ) -> SlotReservation {
         let id = Uuid::new_v4();
         if let Ok(mut reservations) = self.reservations.write() {
             reservations.insert(id, backend_id.to_string());
         }
+        if queued.0 > 0.0 || queued.1 > 0.0 {
+            self.queue_tokens(backend_id, queued.0 as usize, queued.1 as usize);
+        }
         SlotReservation {
             hub: self.clone(),
             id,
+            backend_id: backend_id.to_string(),
+            queued,
             taken_over: false,
         }
     }
@@ -512,13 +522,22 @@ impl LiveStatusHub {
 pub struct SlotReservation {
     hub: LiveStatusHub,
     id: Uuid,
+    backend_id: String,
+    queued: (f64, f64),
     taken_over: bool,
 }
 
 impl SlotReservation {
+    /// The tokens queued at reserve time, for begin_request to store on its
+    /// active entry (dequeue bookkeeping without re-queueing).
+    pub fn queued(&self) -> (f64, f64) {
+        self.queued
+    }
+
     /// Release the reservation because begin_request's active entry now
     /// counts as in-flight. Removes it from the map so it is not double
     /// counted, and marks it taken over so Drop does not remove it again.
+    /// The queued tokens stay in the ledger — the active entry owns them now.
     pub fn take_over(&mut self) {
         if !self.taken_over {
             self.taken_over = true;
@@ -534,6 +553,15 @@ impl Drop for SlotReservation {
         if !self.taken_over {
             if let Ok(mut reservations) = self.hub.reservations.write() {
                 reservations.remove(&self.id);
+            }
+            // Early return before dispatch: undo the queued-token ledger
+            // entry claimed at resolve time.
+            if self.queued.0 > 0.0 || self.queued.1 > 0.0 {
+                self.hub.dequeue_tokens(
+                    &self.backend_id,
+                    self.queued.0 as usize,
+                    self.queued.1 as usize,
+                );
             }
         }
     }
@@ -1320,26 +1348,47 @@ mod tests {
     #[test]
     fn reservations_count_as_in_flight_and_release_on_drop() {
         // Check-then-act fix: a slot reserved at resolve time must be visible
-        // to other requests' in_flight_counts before begin_request runs.
+        // to other requests' in_flight_counts before begin_request runs, and
+        // the queued-token ledger must reflect the reservation's tokens so
+        // concurrent resolves see real load (not just the count cap).
         let hub = LiveStatusHub::new();
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), None);
+        assert_eq!(hub.load_snapshot().queued_tokens.get("backend-a").copied(), None);
 
-        let reservation = hub.reserve_slot("backend-a");
+        let reservation = hub.reserve_slot("backend-a", (100.0, 200.0));
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(1));
+        // Tokens ledgered at resolve time: concurrent resolves see them.
+        assert_eq!(
+            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            Some((100.0, 200.0))
+        );
 
         // A second reservation on the same backend stacks (burst visibility).
-        let second = hub.reserve_slot("backend-a");
+        let second = hub.reserve_slot("backend-a", (50.0, 100.0));
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(2));
+        assert_eq!(
+            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            Some((150.0, 300.0))
+        );
 
         // Take-over (begin_request) removes the reservation from the map —
-        // the active entry replaces it, no double count.
+        // the active entry replaces it, no double count. The tokens stay in
+        // the ledger (the active entry owns them now).
         let mut second = second;
         second.take_over();
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(1));
+        assert_eq!(
+            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            Some((150.0, 300.0))
+        );
 
-        // Drop releases the remaining slot.
+        // Drop releases the remaining slot AND dequeues its tokens.
         drop(reservation);
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), None);
+        assert_eq!(
+            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            Some((50.0, 100.0))
+        );
     }
 
     #[test]
