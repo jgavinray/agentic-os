@@ -320,6 +320,17 @@ pub(crate) async fn handle_streaming_anthropic(
                 done_finalizer
                     .finalize(crate::litellm::TerminalStatus::Success, None, None, counters)
                     .await;
+                // Learn decode speed on the Anthropic streaming path (swarm
+                // review item 4): generated tokens over generation time
+                // (first token to completion).
+                if let Some(first_at) = first_token_at {
+                    let gen_ms = first_at.elapsed().as_millis() as u64;
+                    cache_state.live_status.learn_decode_rate(
+                        &stream_meta.backend_id,
+                        usage.generated_tokens as usize,
+                        gen_ms,
+                    );
+                }
                 live_guard.complete_ref(Some("ok".to_string()));
                 None
             };

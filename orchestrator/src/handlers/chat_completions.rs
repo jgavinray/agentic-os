@@ -88,12 +88,24 @@ pub async fn chat_completions(
     tracing::info!(repo = %repo, task = %task, "routing request");
     scope.apply_to_capture(&mut capture);
 
-    let model_explicit = payload.get("model").and_then(|v| v.as_str()).is_some();
-    let requested_model = payload
+    // A client "model" field is only a pin when it names ONE specific
+    // backend. The deployment default model, "auto", or an empty value are
+    // routing hints, not demands: pinning every default-model request to one
+    // backend starves the rest of the fleet (swarm review item 1 — most SDK
+    // clients always send a model name).
+    let requested_model_raw = payload
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or(&state.default_model)
-        .to_string();
+        .map(str::trim)
+        .unwrap_or("");
+    let model_explicit = !requested_model_raw.is_empty()
+        && requested_model_raw != "auto"
+        && !requested_model_raw.eq_ignore_ascii_case(&state.default_model);
+    let requested_model = if requested_model_raw.is_empty() {
+        state.default_model.clone()
+    } else {
+        requested_model_raw.to_string()
+    };
     let user_content = extract_user_content_openai(&payload);
     if let Some(response) =
         maybe_openai_live_policy_response(&state, &repo, &namespace, &user_content)
@@ -159,32 +171,43 @@ pub async fn chat_completions(
         }
     }
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
-    let sticky_key = scope
-        .conversation_id
-        .or_else(|| crate::proxy_support::conversation_sticky_key(&payload))
-        .or(active_trajectory_id);
+    // Swarm review item 9: agent-scoped affinity key — parallel agents with
+    // the same opening prompt no longer share one sticky key.
+    let sticky_key = crate::proxy_support::agent_scoped_sticky_key(
+        scope.agent_id.as_deref(),
+        scope.conversation_id,
+        &payload,
+    )
+    .or(active_trajectory_id);
     let in_flight = state.live_status.in_flight_counts();
     // Time-based routing (review items 2+5): snapshot the queued-token
-    // ledger and learned rates so scoring sees real load.
-    let load_snapshot = state.live_status.load_snapshot();
-    let fleet_target = match state.fleet.resolve_with_load(
-        &crate::fleet::RouteRequest {
-            requested_model: Some(&requested_model),
-            is_default_model: Some(!model_explicit),
-            expected_output_tokens: None,
-            load: load_snapshot,
-            explicit_backend_id,
-            trajectory_id: sticky_key,
-            user_content: &user_content,
-            intent: Some(request_classification.intent),
-            recommended_route: Some(request_classification.recommended_route),
-            base_effort,
-            signals: &trajectory_signals,
-            payload: &payload,
-            is_anthropic_endpoint: false,
-        },
-        &in_flight,
-    ) {
+    // ledger, learned rates, and per-backend concurrency so scoring sees
+    // real load and divides queued work by max_in_flight (item 3).
+    let load_snapshot = state
+        .live_status
+        .load_snapshot(fleet_concurrency_map(&state.fleet));
+    let route_request = crate::fleet::RouteRequest {
+        requested_model: Some(&requested_model),
+        is_default_model: Some(!model_explicit),
+        // Swarm review item 5: honor the client's max_tokens — a
+        // 20-token ping should not be scored as a full role-cap
+        // generation.
+        expected_output_tokens: payload
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize),
+        load: load_snapshot,
+        explicit_backend_id,
+        trajectory_id: sticky_key,
+        user_content: &user_content,
+        intent: Some(request_classification.intent),
+        recommended_route: Some(request_classification.recommended_route),
+        base_effort,
+        signals: &trajectory_signals,
+        payload: &payload,
+        is_anthropic_endpoint: false,
+    };
+    let fleet_target = match state.fleet.resolve_with_load(&route_request, &in_flight) {
         Ok(target) => target,
         Err(KvGuardError::Capacity(cap)) => {
             // External review item 5: bounded admission — every suitable
@@ -249,17 +272,37 @@ pub async fn chat_completions(
     // concurrent resolves see real load in load_snapshot(). The guard
     // releases the slot and dequeues the tokens on Drop unless begin_request
     // takes it over.
-    let mut slot_reservation = match fleet_target.as_ref() {
-        Some(target) => {
-            let queued = (
-                target.estimated_prompt_tokens as f64,
-                crate::fleet::FleetRole::parse(&target.role.as_str())
-                    .map(|r| state.fleet.config().role_output_cap(&r))
-                    .unwrap_or(0) as f64,
+    // Claim a concurrency slot atomically at resolve time (check-then-act
+    // fix, swarm review item 6): reserve_slot checks capacity and claims
+    // under one lock, so a concurrent burst cannot all pass against the
+    // same stale count. On a lost race (another request took the last slot
+    // between snapshot and claim), re-resolve once against fresh counts and
+    // reserve on the retry target; if that fails too, 429 below.
+    let (fleet_target, mut slot_reservation) = match reserve_or_retry(&state, &route_request, fleet_target) {
+        crate::handlers::chat_completions::SlotClaim::Claimed(target, res) => (Some(target), Some(res)),
+        crate::handlers::chat_completions::SlotClaim::Retried(target, res) => (Some(target), Some(res)),
+        crate::handlers::chat_completions::SlotClaim::NoTarget => (None, None),
+        crate::handlers::chat_completions::SlotClaim::Capacity(cap) => {
+            tracing::warn!(
+                endpoint = "chat/completions",
+                role_backends = ?cap.role_backends,
+                retry_after_secs = cap.retry_after_secs,
+                "rejecting request: slot race lost and all role backends at capacity"
             );
-            Some(state.live_status.reserve_slot(&target.backend.id, queued))
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("Retry-After", cap.retry_after_secs.to_string())],
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "type": "fleet_capacity_exhausted",
+                        "message": cap.to_string(),
+                        "role_backends": cap.role_backends,
+                        "retry_after_secs": cap.retry_after_secs,
+                    }
+                })),
+            )
+                .into_response();
         }
-        None => None,
     };
 
     let (route, upstream_endpoint, effective_prefix_mode, fleet_metadata) =
@@ -666,4 +709,92 @@ pub async fn chat_completions(
         live_guard.fail(Some(format!("http_{}", response.status().as_u16())));
     }
     response
+}
+
+/// Per-backend effective concurrency (max_in_flight or default) for the
+/// load snapshot, so wait estimates divide queued work by it (swarm review
+/// item 3).
+pub(crate) fn fleet_concurrency_map(
+    fleet: &crate::fleet::FleetRouter,
+) -> std::collections::HashMap<String, usize> {
+    fleet
+        .enabled_backends()
+        .into_iter()
+        .map(|b| (b.id.clone(), b.effective_max_in_flight()))
+        .collect()
+}
+
+/// Outcome of claiming a slot for the resolved target (swarm review item 6).
+pub(crate) enum SlotClaim {
+    /// Slot claimed for this target (unchanged).
+    Claimed(
+        crate::fleet::ResolvedTarget,
+        crate::live_status::SlotReservation,
+    ),
+    /// Lost the race, re-resolved, and claimed the retry target instead.
+    Retried(
+        crate::fleet::ResolvedTarget,
+        crate::live_status::SlotReservation,
+    ),
+    /// No fleet target to begin with (no fleet configured / unhealthy).
+    NoTarget,
+    /// Everything suitable is at capacity — caller should 429 with this.
+    Capacity(crate::fleet::CapacityExhausted),
+}
+
+/// Atomically claim a concurrency slot for the resolved target. On a lost
+/// race (another request took the last slot between the load snapshot and
+/// the claim), re-resolve once against fresh in-flight counts and claim the
+/// retry target. Item 2: only the UNCACHED prompt tokens are ledgered.
+pub(crate) fn reserve_or_retry(
+    state: &std::sync::Arc<crate::state::AppState>,
+    route_request: &crate::fleet::RouteRequest<'_>,
+    fleet_target: Option<crate::fleet::ResolvedTarget>,
+) -> SlotClaim {
+    let Some(target) = fleet_target else {
+        return SlotClaim::NoTarget;
+    };
+    let queued_for = |t: &crate::fleet::ResolvedTarget| {
+        (
+            t.estimated_prompt_tokens
+                .saturating_sub(t.cached_prefix_tokens) as f64,
+            t.expected_output_tokens as f64,
+        )
+    };
+    let queued = queued_for(&target);
+    let cap = target.backend.effective_max_in_flight();
+    if let Some(res) =
+        state
+            .live_status
+            .reserve_slot(&target.backend.id, queued, cap)
+    {
+        return SlotClaim::Claimed(target, res);
+    }
+    // Lost the race: re-resolve against fresh counts (reservations count as
+    // in-flight, so the filled backend is excluded).
+    let fresh_counts = state.live_status.in_flight_counts();
+    match state
+        .fleet
+        .resolve_with_load(route_request, &fresh_counts)
+    {
+        Ok(Some(retry_target)) => {
+            let retry_queued = queued_for(&retry_target);
+            let retry_cap = retry_target.backend.effective_max_in_flight();
+            if let Some(res) = state.live_status.reserve_slot(
+                &retry_target.backend.id,
+                retry_queued,
+                retry_cap,
+            ) {
+                return SlotClaim::Retried(retry_target, res);
+            }
+            // Retry target also filled (another burst request won it).
+            SlotClaim::Capacity(crate::fleet::CapacityExhausted {
+                role_backends: vec![retry_target.backend.id],
+                retry_after_secs: 1,
+            })
+        }
+        Ok(None) => SlotClaim::NoTarget,
+        Err(crate::fleet::KvGuardError::Capacity(cap_err)) => SlotClaim::Capacity(cap_err),
+        Err(crate::fleet::KvGuardError::Kv { .. }) => SlotClaim::NoTarget,
+    }
 }

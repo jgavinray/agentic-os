@@ -37,6 +37,19 @@ pub(crate) async fn handle_openai_non_streaming(
         Ok((val, latency_ms)) => {
             record_json_success_capture(state, capture, &val).await;
             let usage = TokenUsage::from_openai_value(&val);
+            // Learn decode speed on the non-streaming path too (swarm review
+            // item 4): generated tokens over total latency. Coarser than the
+            // streaming variant (includes prefill) but still a valid lower
+            // bound that keeps the rate off the default.
+            if let Some(route) = finalizer.attempt().selected_route.as_deref() {
+                if let Some(backend_id) = route.strip_prefix("fleet:") {
+                    state.live_status.learn_decode_rate(
+                        backend_id,
+                        usage.generated_tokens as usize,
+                        latency_ms.max(0) as u64,
+                    );
+                }
+            }
             let provider_cache = crate::litellm::ProviderCacheCounters::from_value(&val);
             crate::vllm_metrics::record_cache_observation(
                 state,

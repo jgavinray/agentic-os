@@ -125,6 +125,18 @@ async fn main() -> Result<(), anyhow::Error> {
         metrics,
     });
 
+    // Seed per-backend prefill/decode rates from fleet.json so every
+    // backend's time-based score starts from a declared rate instead of the
+    // env defaults (swarm review item 4). Learned rates override these.
+    for backend in state.fleet.enabled_backends() {
+        if let Some(rate) = backend.prefill_tokens_per_sec {
+            state.live_status.seed_prefill_rate(&backend.id, rate);
+        }
+        if let Some(rate) = backend.decode_tokens_per_sec {
+            state.live_status.seed_decode_rate(&backend.id, rate);
+        }
+    }
+
     if config.startup_backfill_blocking {
         startup_backfill::run_startup_harness_feedback_backfill(&state).await;
         startup_backfill::run_startup_request_classification_backfill(&state).await?;

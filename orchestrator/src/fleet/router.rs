@@ -40,11 +40,16 @@ pub struct LoadSnapshot {
     pub prefill_rates: HashMap<String, f64>,
     /// Learned decode speed per backend id (tokens/sec).
     pub decode_rates: HashMap<String, f64>,
+    /// Concurrency per backend id (effective max_in_flight). Queued work
+    /// runs `concurrency`-wide, so the wait is work divided by this — not
+    /// serial (swarm review item 3).
+    pub concurrency: HashMap<String, usize>,
 }
 
 impl LoadSnapshot {
-    /// Estimated seconds until this backend starts serving a NEW request
-    /// (work queued ahead of it).
+    /// Estimated seconds until this backend starts serving a NEW request:
+    /// queued work divided by the backend's concurrency (up to
+    /// `max_in_flight` requests run side by side), not serially.
     fn wait_seconds(&self, backend_id: &str, tuning: &FleetTuning) -> f64 {
         let Some((q_prefill, q_decode)) = self.queued_tokens.get(backend_id) else {
             return 0.0;
@@ -59,7 +64,8 @@ impl LoadSnapshot {
             .get(backend_id)
             .copied()
             .unwrap_or(tuning.default_decode_rate);
-        q_prefill / prefill_rate.max(1.0) + q_decode / decode_rate.max(1.0)
+        let parallel = self.concurrency.get(backend_id).copied().unwrap_or(1).max(1) as f64;
+        (q_prefill / prefill_rate.max(1.0) + q_decode / decode_rate.max(1.0)) / parallel
     }
 
     /// Estimated seconds to serve this request once started.
@@ -136,6 +142,16 @@ pub struct ResolvedTarget {
     pub selection_reason: String,
     pub escalation: EscalationDecision,
     pub estimated_prompt_tokens: usize,
+    /// Tokens of the prompt the winning backend already holds in KV cache
+    /// for this conversation (its sticky prefix). The uncached remainder is
+    /// what actually costs prefill time — the queued-token ledger must
+    /// record only that (swarm review item 2).
+    pub cached_prefix_tokens: usize,
+    /// Expected output tokens the router scored this request with: the
+    /// client's max_tokens (when sent), else the role cap, capped by the
+    /// backend's own output limit (swarm review item 5). The queued-token
+    /// ledger records this, not the raw role cap.
+    pub expected_output_tokens: usize,
     /// Time-based score (seconds) of the winning backend: queued wait + this
     /// request's prefill/decode cost (external review items 2+6).
     pub score_seconds: Option<f64>,
@@ -254,6 +270,30 @@ impl FleetRouter {
         &self.config
     }
 
+    /// Time score for a pinned backend (swarm review item 7a): pins record
+    /// score_seconds too so their decisions are auditable in the routing
+    /// ledger like role-based selections. The pinned backend's cached
+    /// prefix (if any) lowers its cost the same way as role selection.
+    fn pin_score_seconds(
+        &self,
+        req: &RouteRequest<'_>,
+        escalation: &EscalationDecision,
+        backend: &BackendConfig,
+        estimated_tokens: usize,
+    ) -> Option<f64> {
+        let expected = scored_expected_output_for(
+            req,
+            self.config.role_output_cap(&escalation.role),
+            backend,
+        );
+        let cached = self.kv_affinity_bonus(req.trajectory_id, &backend.id);
+        let uncached = estimated_tokens.saturating_sub(cached);
+        Some(
+            req.load
+                .score_seconds(&backend.id, uncached, expected, &self.tuning),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.config.is_empty()
     }
@@ -335,13 +375,23 @@ impl FleetRouter {
         let escalation =
             evaluate_escalation(base_role, req.base_effort, req.signals, &matched_profiles);
 
+        let pin_score_for = |b: &BackendConfig| {
+            let expected = (req
+                .expected_output_tokens
+                .unwrap_or_else(|| self.config.role_output_cap(&escalation.role)) as u64)
+                .min(b.max_output_tokens.unwrap_or(u64::MAX)) as usize;
+            let cached = self.kv_affinity_bonus(req.trajectory_id, &b.id);
+            let uncached = estimated_tokens.saturating_sub(cached);
+            req.load.score_seconds(&b.id, uncached, expected, &self.tuning)
+        };
+
         // 1. Explicit backend override via header (`x-agent-backend`) or exact backend id / model name / alias.
         // Admission control applies to pins too (external review item 5): a
         // pinned backend at its concurrency cap returns Capacity so the caller
         // can 429 instead of queueing behind a full backend. Use
         // `is_healthy`-checked auto routing if you need a fallback instead.
         let capacity_error = |backends: Vec<String>| {
-            let retry_after_secs = backends
+            let base_retry_after = backends
                 .iter()
                 .filter_map(|id| enabled.iter().find(|b| &b.id == id))
                 .map(|b| req.load.wait_seconds(&b.id, &self.tuning))
@@ -350,25 +400,44 @@ impl FleetRouter {
                 .max(1.0) as u64;
             KvGuardError::Capacity(CapacityExhausted {
                 role_backends: backends,
-                retry_after_secs,
+                retry_after_secs: retry_after_with_jitter(base_retry_after),
             })
         };
         if let Some(explicit_id) = req.explicit_backend_id {
             if let Some(backend) = enabled.iter().copied().find(|b| b.id == explicit_id) {
-                let count = in_flight.get(&backend.id).copied().unwrap_or(0);
-                if backend.at_capacity(count) {
-                    return Err(capacity_error(vec![backend.id.clone()]));
+                // Swarm review item 7: a pinned backend that is unhealthy
+                // (circuit open) cannot serve anyone — fall through to role
+                // selection instead of dispatching into a dead backend.
+                // At capacity the pin still 429s: an explicit backend
+                // header is an operator demand, not a hint.
+                if !self.is_healthy(&backend.id) {
+                    tracing::warn!(
+                        pinned_backend = %backend.id,
+                        "pinned backend unhealthy; falling back to role selection"
+                    );
+                } else {
+                    let count = in_flight.get(&backend.id).copied().unwrap_or(0);
+                    if backend.at_capacity(count) {
+                        return Err(capacity_error(vec![backend.id.clone()]));
+                    }
+                    let pin_score = pin_score_for(backend);
+                    let pin_expected = (req
+                        .expected_output_tokens
+                        .unwrap_or_else(|| self.config.role_output_cap(&escalation.role)) as u64)
+                        .min(backend.max_output_tokens.unwrap_or(u64::MAX)) as usize;
+                    return self.finalize_target(
+                        backend,
+                        &enabled,
+                        estimated_tokens,
+                        escalation,
+                        req.trajectory_id,
+                        req.is_anthropic_endpoint,
+                        "explicit_backend_header",
+                        Some(pin_score),
+                        Some(pin_expected),
+                        in_flight,
+                    );
                 }
-                return self.finalize_target(
-                    backend,
-                    &enabled,
-                    estimated_tokens,
-                    escalation,
-                    req.trajectory_id,
-                    req.is_anthropic_endpoint,
-                    "explicit_backend_header",
-                    None,
-                );
             }
         }
         // Exact-model match honors an explicit client model request, but the
@@ -384,19 +453,35 @@ impl FleetRouter {
                         && backend_supports_endpoint(b, req.is_anthropic_endpoint)
                 }) {
                     if !escalation.break_sticky_affinity {
+                        // Swarm review item 7: a model-name pin is a soft
+                        // demand — when the named backend is unhealthy or
+                        // full, fall back to role selection instead of 429ing
+                        // while the rest of the fleet is idle.
                         let count = in_flight.get(&backend.id).copied().unwrap_or(0);
-                        if backend.at_capacity(count) {
-                            return Err(capacity_error(vec![backend.id.clone()]));
+                        if self.is_healthy(&backend.id) && !backend.at_capacity(count) {
+                            let pin_score = pin_score_for(backend);
+                            let pin_expected = (req
+                                .expected_output_tokens
+                                .unwrap_or_else(|| self.config.role_output_cap(&escalation.role))
+                                    as u64)
+                                .min(backend.max_output_tokens.unwrap_or(u64::MAX)) as usize;
+                            return self.finalize_target(
+                                backend,
+                                &enabled,
+                                estimated_tokens,
+                                escalation,
+                                req.trajectory_id,
+                                req.is_anthropic_endpoint,
+                                "exact_model_match",
+                                Some(pin_score),
+                                Some(pin_expected),
+                                in_flight,
+                            );
                         }
-                        return self.finalize_target(
-                            backend,
-                            &enabled,
-                            estimated_tokens,
-                            escalation,
-                            req.trajectory_id,
-                            req.is_anthropic_endpoint,
-                            "exact_model_match",
-                            None,
+                        tracing::warn!(
+                            pinned_model = requested_model,
+                            backend_id = %backend.id,
+                            "model-pinned backend unhealthy or at capacity; falling back to role selection"
                         );
                     }
                 }
@@ -490,14 +575,19 @@ impl FleetRouter {
             // already holds for this conversation. Sticky affinity falls out
             // naturally: a warm backend skips re-prefill and wins unless its
             // queue costs more than re-prefilling elsewhere.
-            let expected_output = req
-                .expected_output_tokens
-                .unwrap_or(self.config.role_output_cap(&escalation.role));
+            // Swarm review item 5: expected output is the client's
+            // max_tokens (when sent), else the role cap — and never above
+            // this backend's own output limit.
+            let cap = |b: &BackendConfig| {
+                (req.expected_output_tokens
+                    .unwrap_or(self.config.role_output_cap(&escalation.role)) as u64)
+                    .min(b.max_output_tokens.unwrap_or(u64::MAX)) as usize
+            };
             let selected = *pool
                 .iter()
                 .min_by(|a, b| {
-                    let score_a = self.time_score(req, a, estimated_tokens, expected_output);
-                    let score_b = self.time_score(req, b, estimated_tokens, expected_output);
+                    let score_a = self.time_score(req, a, estimated_tokens, cap(a));
+                    let score_b = self.time_score(req, b, estimated_tokens, cap(b));
                     score_a
                         .partial_cmp(&score_b)
                         .unwrap_or(std::cmp::Ordering::Equal)
@@ -508,7 +598,7 @@ impl FleetRouter {
                 req,
                 &selected,
                 estimated_tokens,
-                expected_output,
+                cap(&selected),
             ));
             chosen = Some(selected);
             break;
@@ -612,7 +702,7 @@ impl FleetRouter {
                 );
                 return Ok(None);
             }
-            let retry_after_secs = capacity_blocked
+            let base_retry_after = capacity_blocked
                 .iter()
                 .filter_map(|id| enabled.iter().find(|b| &b.id == id))
                 .map(|b| req.load.wait_seconds(&b.id, &self.tuning))
@@ -621,7 +711,7 @@ impl FleetRouter {
                 .max(1.0) as u64;
             return Err(KvGuardError::Capacity(CapacityExhausted {
                 role_backends: capacity_blocked,
-                retry_after_secs,
+                retry_after_secs: retry_after_with_jitter(base_retry_after),
             }));
         };
 
@@ -632,6 +722,13 @@ impl FleetRouter {
         } else {
             format!("fleet_role:{}", escalation.role.as_str())
         };
+        let scored_expected_output = selected_score_seconds.map(|_| {
+            scored_expected_output_for(
+                req,
+                self.config.role_output_cap(&escalation.role),
+                backend,
+            )
+        });
 
         self.finalize_target(
             backend,
@@ -642,6 +739,8 @@ impl FleetRouter {
             req.is_anthropic_endpoint,
             &reason,
             selected_score_seconds,
+            scored_expected_output,
+            in_flight,
         )
     }
 
@@ -656,21 +755,26 @@ impl FleetRouter {
         is_anthropic_endpoint: bool,
         reason: &str,
         score_seconds: Option<f64>,
+        scored_expected_output: Option<usize>,
+        in_flight: &HashMap<String, usize>,
     ) -> Result<Option<ResolvedTarget>, KvGuardError> {
+        // Swarm review item 8: the KV-guard spill must respect capacity and
+        // pick by time score, not land on the first healthy backend with
+        // room for the prompt (which could be at its concurrency cap).
+        let spill_fits = |b: &BackendConfig| {
+            self.is_healthy(&b.id)
+                && backend_supports_endpoint(b, is_anthropic_endpoint)
+                && backend_fits_prompt(b, estimated_tokens)
+                && !b.at_capacity(in_flight.get(&b.id).copied().unwrap_or(0))
+        };
         let selected = if backend_fits_prompt(backend, estimated_tokens) {
             backend
         } else if let Some(spillover) = enabled
             .iter()
-            .copied()
-            .find(|b| {
-                self.is_healthy(&b.id)
-                    && backend_supports_endpoint(b, is_anthropic_endpoint)
-                    && backend_fits_prompt(b, estimated_tokens)
-            })
+            .find(|b| spill_fits(b))
             .or_else(|| {
                 enabled
                     .iter()
-                    .copied()
                     .find(|b| self.is_healthy(&b.id) && backend_fits_prompt(b, estimated_tokens))
             })
         {
@@ -713,6 +817,7 @@ impl FleetRouter {
             }
         }
 
+        let cached_prefix_tokens = self.kv_affinity_bonus(trajectory_id, &selected.id);
         Ok(Some(ResolvedTarget {
             backend: selected.clone(),
             prefix_mode,
@@ -721,6 +826,9 @@ impl FleetRouter {
             selection_reason: reason.to_string(),
             escalation,
             estimated_prompt_tokens: estimated_tokens,
+            cached_prefix_tokens,
+            expected_output_tokens: scored_expected_output
+                .unwrap_or_else(|| self.config.role_output_cap(&role)),
             score_seconds,
         }))
     }
@@ -793,6 +901,36 @@ impl FleetRouter {
             },
         );
     }
+}
+
+/// Retry-After with jitter (swarm review item 10): every rejected client
+/// getting the same value makes a swarm retry all at once and re-saturate
+/// in lockstep. Add 0–25% uniform jitter to spread the retries.
+fn retry_after_with_jitter(base_secs: u64) -> u64 {
+    let jitter = (base_secs as f64 * 0.25) as u64;
+    if jitter == 0 {
+        return base_secs;
+    }
+    // Cheap per-process jitter without pulling a rand dependency: mix the
+    // nanosecond clock into a multiplicative hash.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = nanos.wrapping_mul(0x9E3779B97F4A7C15) >> 32;
+    base_secs + (mixed % (jitter + 1))
+}
+
+/// Expected output tokens used for scoring/ledgering this request: the
+/// client's max_tokens (when sent), else `role_cap`, capped by the
+/// backend's own output limit (swarm review item 5).
+fn scored_expected_output_for(
+    req: &RouteRequest<'_>,
+    role_cap: usize,
+    backend: &BackendConfig,
+) -> usize {
+    (req.expected_output_tokens.unwrap_or(role_cap) as u64)
+        .min(backend.max_output_tokens.unwrap_or(u64::MAX)) as usize
 }
 
 fn backend_supports_endpoint(backend: &BackendConfig, is_anthropic_endpoint: bool) -> bool {

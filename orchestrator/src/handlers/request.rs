@@ -23,10 +23,18 @@ impl HandlerRequestScope {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
             .filter(|s| !s.trim().is_empty());
+        // Swarm review item 9: accept ANY non-empty conversation id, not
+        // just UUIDs — clients send opaque ids. Non-UUID strings hash to a
+        // stable UUID so the affinity key type is unchanged.
         let conversation_id = headers
             .get("x-conversation-id")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| Uuid::parse_str(s).ok());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| match Uuid::parse_str(s) {
+                Ok(id) => Some(id),
+                Err(_) => Some(crate::proxy_support::seeded_uuid(&[s.as_bytes()])),
+            });
         let repo = headers
             .get("x-agent-repo")
             .and_then(|v| v.to_str().ok())
@@ -101,9 +109,18 @@ mod tests {
         let scope = HandlerRequestScope::from_headers(&h, "ns".to_string(), "engineering");
         assert_eq!(scope.conversation_id, Some(id));
 
-        let bad = headers(&[("x-conversation-id", "not-a-uuid")]);
-        let scope2 = HandlerRequestScope::from_headers(&bad, "ns".to_string(), "engineering");
-        assert_eq!(scope2.conversation_id, None);
+        // Swarm review item 9: any non-empty conversation id is accepted —
+        // opaque client ids hash to a stable UUID instead of being dropped.
+        let opaque = headers(&[("x-conversation-id", "not-a-uuid")]);
+        let scope2 = HandlerRequestScope::from_headers(&opaque, "ns".to_string(), "engineering");
+        assert!(scope2.conversation_id.is_some());
+        // Stable: the same string maps to the same UUID across requests.
+        let scope3 = HandlerRequestScope::from_headers(&opaque, "ns".to_string(), "engineering");
+        assert_eq!(scope2.conversation_id, scope3.conversation_id);
+        // And differs from another string's UUID.
+        let other = headers(&[("x-conversation-id", "different-id")]);
+        let scope4 = HandlerRequestScope::from_headers(&other, "ns".to_string(), "engineering");
+        assert_ne!(scope2.conversation_id, scope4.conversation_id);
     }
 
     #[test]

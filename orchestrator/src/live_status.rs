@@ -134,6 +134,20 @@ impl LiveStatusHub {
         }
     }
 
+    /// Seed decode speed from fleet.json (swarm review item 4): every
+    /// backend can declare `decode_tokens_per_sec` so its score starts from
+    /// a measured rate instead of the 60 tok/s default.
+    pub fn seed_decode_rate(&self, backend_id: &str, tokens_per_sec: f64) {
+        if tokens_per_sec <= 0.0 {
+            return;
+        }
+        if let Ok(mut rates) = self.decode_rates.write() {
+            rates
+                .entry(backend_id.to_string())
+                .or_insert(tokens_per_sec);
+        }
+    }
+
     /// Learn cold-prefill speed from a completed time-to-first-token. Small prompts and
     /// fast first tokens (likely prefix-cache hits) are ignored so they cannot inflate the rate.
     fn learn_prefill_rate(&self, backend_id: &str, prompt_tokens: usize, ttft_ms: u64) {
@@ -287,6 +301,15 @@ impl LiveStatusHub {
             {
                 self.learn_prefill_rate(bid, tokens, ttft_ms);
             }
+            // Prefill is done: remove its tokens from the queue ledger so
+            // the wait estimate for concurrent resolves reflects only the
+            // remaining decode work (swarm review item 2).
+            if entry.queued.0 > 0.0 {
+                if let Some(bid) = entry.backend_id.as_deref() {
+                    self.dequeue_tokens(bid, entry.queued.0 as usize, 0);
+                    entry.queued.0 = 0.0;
+                }
+            }
             LiveEvent {
                 timestamp: Utc::now(),
                 kind: "first_token".to_string(),
@@ -372,21 +395,46 @@ impl LiveStatusHub {
         &self,
         backend_id: &str,
         queued: (f64, f64),
-    ) -> SlotReservation {
+        max_in_flight: usize,
+    ) -> Option<SlotReservation> {
+        // Atomic check-and-claim (swarm review item 6): the snapshot was
+        // taken before scoring, and other requests can resolve in between.
+        // Holding the reservations write lock across the check and the
+        // insert makes snapshot-check-claim one step — a concurrent burst
+        // cannot all pass against the same stale count.
         let id = Uuid::new_v4();
-        if let Ok(mut reservations) = self.reservations.write() {
+        {
+            let Ok(mut reservations) = self.reservations.write() else {
+                return None;
+            };
+            // Count BOTH active entries and existing reservations: a request
+            // that already took over its reservation is still in flight, and
+            // ignoring it would let the burst overshoot the cap.
+            let active_here = self
+                .active
+                .read()
+                .map(|a| {
+                    a.values()
+                        .filter(|e| e.backend_id.as_deref() == Some(backend_id))
+                        .count()
+                })
+                .unwrap_or(0);
+            let reserved_here = reservations.values().filter(|b| *b == backend_id).count();
+            if active_here + reserved_here >= max_in_flight {
+                return None;
+            }
             reservations.insert(id, backend_id.to_string());
         }
         if queued.0 > 0.0 || queued.1 > 0.0 {
             self.queue_tokens(backend_id, queued.0 as usize, queued.1 as usize);
         }
-        SlotReservation {
+        Some(SlotReservation {
             hub: self.clone(),
             id,
             backend_id: backend_id.to_string(),
             queued,
             taken_over: false,
-        }
+        })
     }
 
     /// Record a dispatch: add this request's estimated prefill (uncached
@@ -412,7 +460,10 @@ impl LiveStatusHub {
 
     /// Build the routing-time load snapshot: queued token ledger plus learned
     /// prefill/decode rates per backend (time-based scoring, review items 2+5).
-    pub fn load_snapshot(&self) -> crate::fleet::LoadSnapshot {
+    pub fn load_snapshot(
+        &self,
+        concurrency: HashMap<String, usize>,
+    ) -> crate::fleet::LoadSnapshot {
         crate::fleet::LoadSnapshot {
             queued_tokens: self.queued_token_counts(),
             prefill_rates: self
@@ -425,6 +476,7 @@ impl LiveStatusHub {
                 .read()
                 .map(|r| r.clone())
                 .unwrap_or_default(),
+            concurrency,
         }
     }
 
@@ -1353,40 +1405,59 @@ mod tests {
         // concurrent resolves see real load (not just the count cap).
         let hub = LiveStatusHub::new();
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), None);
-        assert_eq!(hub.load_snapshot().queued_tokens.get("backend-a").copied(), None);
+        assert_eq!(hub.load_snapshot(Default::default()).queued_tokens.get("backend-a").copied(), None);
 
-        let reservation = hub.reserve_slot("backend-a", (100.0, 200.0));
+        let reservation = hub
+            .reserve_slot("backend-a", (100.0, 200.0), 3)
+            .expect("slot available");
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(1));
         // Tokens ledgered at resolve time: concurrent resolves see them.
         assert_eq!(
-            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            hub.load_snapshot(Default::default()).queued_tokens.get("backend-a").copied(),
             Some((100.0, 200.0))
         );
 
         // A second reservation on the same backend stacks (burst visibility).
-        let second = hub.reserve_slot("backend-a", (50.0, 100.0));
+        let second = hub
+            .reserve_slot("backend-a", (50.0, 100.0), 3)
+            .expect("slot available");
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(2));
         assert_eq!(
-            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            hub.load_snapshot(Default::default()).queued_tokens.get("backend-a").copied(),
             Some((150.0, 300.0))
         );
+
+        // Atomic check-and-claim (swarm review item 6): with two slots
+        // already reserved and cap 3, a third fits and a fourth is refused —
+        // the burst cannot overshoot the cap.
+        let third = hub
+            .reserve_slot("backend-a", (0.0, 0.0), 3)
+            .expect("third slot available");
+        assert!(hub.reserve_slot("backend-a", (0.0, 0.0), 3).is_none());
 
         // Take-over (begin_request) removes the reservation from the map —
         // the active entry replaces it, no double count. The tokens stay in
         // the ledger (the active entry owns them now).
         let mut second = second;
         second.take_over();
+        // take_over removes second's reservation (begin_request inserts the
+        // active entry that replaces it; the test calls take_over directly,
+        // so no active entry here): first + third remain = 2.
+        assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(2));
+        // Dropping third releases its slot: down to 1 (first).
+        drop(third);
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), Some(1));
         assert_eq!(
-            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            hub.load_snapshot(Default::default()).queued_tokens.get("backend-a").copied(),
             Some((150.0, 300.0))
         );
 
-        // Drop releases the remaining slot AND dequeues its tokens.
+        // Dropping the first reservation releases its slot AND dequeues its
+        // tokens (100, 200): the ledger drops to second's (50, 100).
         drop(reservation);
         assert_eq!(hub.in_flight_counts().get("backend-a").copied(), None);
         assert_eq!(
-            hub.load_snapshot().queued_tokens.get("backend-a").copied(),
+            hub.load_snapshot(Default::default()).queued_tokens.get("backend-a").copied(),
             Some((50.0, 100.0))
         );
     }

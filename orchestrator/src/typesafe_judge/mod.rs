@@ -56,7 +56,17 @@ pub struct TypeSafeConfig {
 
 impl TypeSafeConfig {
     pub fn from_env() -> Option<Self> {
-        let api_key = startup_env::optional_trimmed_env("TYPESAFE_API_KEY")?;
+        // Swarm review (Jev, lean): the local OpenJev shadow judge must be
+        // buildable WITHOUT a TypeSafe API key — on lean defaults the
+        // shadow URL is set but the key is empty, and bailing here left
+        // OpenJev entirely dark. With no key the judge runs shadow-only:
+        // it spawns OpenJev evaluations in the background and never calls
+        // the TypeSafe API.
+        let api_key = startup_env::optional_trimmed_env("TYPESAFE_API_KEY").unwrap_or_default();
+        let openjev_shadow = OpenJevShadowConfig::from_env();
+        if api_key.is_empty() && openjev_shadow.is_none() {
+            return None;
+        }
         let base_url = startup_env::optional_trimmed_url_env("TYPESAFE_BASE_URL")
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let model = startup_env::optional_trimmed_env("TYPESAFE_MODEL")
@@ -71,7 +81,6 @@ impl TypeSafeConfig {
         let post_turn_enabled = startup_env::bool_env("TYPESAFE_POST_TURN_ENABLED", true);
         let pre_route_shadow_only = startup_env::bool_env("TYPESAFE_PRE_ROUTE_SHADOW_ONLY", false);
         let repo_allowlist = startup_env::comma_list_env("TYPESAFE_REPO_ALLOWLIST");
-        let openjev_shadow = OpenJevShadowConfig::from_env();
         Some(Self {
             api_key,
             base_url,
@@ -255,6 +264,21 @@ impl TypeSafeJudge {
                 },
             );
         }
+        // Lean mode (swarm review, Jev): no TypeSafe API key — the judge is
+        // shadow-only. The OpenJev eval above is already spawned in the
+        // background; return a no-op decision without calling the API so
+        // routing is never blocked.
+        if self.config.api_key.is_empty() {
+            return Ok(PreRouteDecision {
+                signals: JudgeEscalationSignals::default(),
+                decision_taken: "openjev_shadow_only".to_string(),
+                task_kind: None,
+                task_kind_probability: None,
+                reaction_type: None,
+                reaction_probability: None,
+                probabilities: Value::Null,
+            });
+        }
         let request_payload = json!({
             "model": self.config.model,
             "state": state,
@@ -365,6 +389,21 @@ impl TypeSafeJudge {
                     state: state.clone(),
                 },
             );
+        }
+        // Lean mode (swarm review, Jev): shadow-only — OpenJev eval is
+        // spawned above; no TypeSafe API call, routing never blocked.
+        if self.config.api_key.is_empty() {
+            return Ok(PostTurnDecision {
+                turn_outcome: None,
+                verification_passed: None,
+                unverified_completion_claim: None,
+                flag_unverified_completion: false,
+                scope_creep: None,
+                flag_scope_creep: false,
+                request_accomplished: None,
+                request_accomplished_probability: None,
+                decision_taken: "openjev_shadow_only".to_string(),
+            });
         }
         let request_payload = json!({
             "model": self.config.model,
