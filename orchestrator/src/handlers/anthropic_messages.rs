@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::anthropic;
 use crate::auth::{authenticate, check_rate_limit};
 use crate::fleet::KvGuardError;
+use crate::handlers::chat_completions::{reserve_or_retry, SlotClaim};
 use crate::handlers_anthropic_completion::handle_anthropic_non_streaming;
 use crate::handlers_context::pack_context_into_anthropic_req;
 use crate::handlers_litellm_attempt::prepare_litellm_attempt;
@@ -114,12 +115,22 @@ pub async fn messages(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    let model_explicit = payload.get("model").and_then(|v| v.as_str()).is_some();
-    let model = payload
+    // A client "model" field is only a pin when it names ONE specific
+    // backend. The deployment default model, "auto", or an empty value are
+    // routing hints, not demands (swarm review item 1).
+    let model_raw = payload
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or(&state.default_model)
-        .to_string();
+        .map(str::trim)
+        .unwrap_or("");
+    let model_explicit = !model_raw.is_empty()
+        && model_raw != "auto"
+        && !model_raw.eq_ignore_ascii_case(&state.default_model);
+    let model = if model_raw.is_empty() {
+        state.default_model.clone()
+    } else {
+        model_raw.to_string()
+    };
 
     let session_id = find_or_create_capture_session(&state, &repo, &task).await;
     let (request_classification, mut request_policy) = classify_and_derive_request_policy(
@@ -167,31 +178,39 @@ pub async fn messages(
         }
     }
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
-    let sticky_key = scope
-        .conversation_id
-        .or_else(|| crate::proxy_support::conversation_sticky_key(&payload))
-        .or(active_trajectory_id);
+    // Swarm review item 9: agent-scoped affinity key — parallel agents with
+    // the same opening prompt no longer share one sticky key.
+    let sticky_key = crate::proxy_support::agent_scoped_sticky_key(
+        scope.agent_id.as_deref(),
+        scope.conversation_id,
+        &payload,
+    )
+    .or(active_trajectory_id);
     let in_flight = state.live_status.in_flight_counts();
-    let fleet_target = match state.fleet.resolve_with_load(
-        &crate::fleet::RouteRequest {
-            requested_model: Some(&model),
-            is_default_model: Some(!model_explicit),
-            expected_output_tokens: None,
-            // Time-based routing (review items 2+5): snapshot the queued-token
-            // ledger and learned rates so scoring sees real load.
-            load: state.live_status.load_snapshot(),
-            explicit_backend_id,
-            trajectory_id: sticky_key,
-            user_content: &user_content,
-            intent: Some(request_classification.intent),
-            recommended_route: Some(request_classification.recommended_route),
-            base_effort,
-            signals: &trajectory_signals,
-            payload: &payload,
-            is_anthropic_endpoint: true,
-        },
-        &in_flight,
-    ) {
+    let route_request = crate::fleet::RouteRequest {
+        requested_model: Some(&model),
+        is_default_model: Some(!model_explicit),
+        // Swarm review item 5: honor the client's max_tokens.
+        expected_output_tokens: payload
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize),
+        // Time-based routing (review items 2+5): snapshot the queued-token
+        // ledger, learned rates, and per-backend concurrency (item 3).
+        load: state.live_status.load_snapshot(
+            crate::handlers::chat_completions::fleet_concurrency_map(&state.fleet),
+        ),
+        explicit_backend_id,
+        trajectory_id: sticky_key,
+        user_content: &user_content,
+        intent: Some(request_classification.intent),
+        recommended_route: Some(request_classification.recommended_route),
+        base_effort,
+        signals: &trajectory_signals,
+        payload: &payload,
+        is_anthropic_endpoint: true,
+    };
+    let fleet_target = match state.fleet.resolve_with_load(&route_request, &in_flight) {
         Ok(target) => target,
         Err(KvGuardError::Capacity(cap)) => {
             // External review item 5: bounded admission — every suitable
@@ -241,25 +260,36 @@ pub async fn messages(
         }
     };
 
-    // Claim a concurrency slot synchronously at resolve time (check-then-act
-    // fix): begin_request runs much later, after context packing and other
-    // awaits, so without this a simultaneous burst all resolves against the
-    // same stale in-flight count and overshoots the per-backend cap. The
-    // queued-token ledger is also claimed here (not in begin_request) so
-    // concurrent resolves see real load in load_snapshot(). The guard
-    // releases the slot and dequeues the tokens on Drop unless begin_request
-    // takes it over.
-    let mut slot_reservation = match fleet_target.as_ref() {
-        Some(target) => {
-            let queued = (
-                target.estimated_prompt_tokens as f64,
-                crate::fleet::FleetRole::parse(&target.role.as_str())
-                    .map(|r| state.fleet.config().role_output_cap(&r))
-                    .unwrap_or(0) as f64,
+    // Claim a concurrency slot atomically at resolve time (swarm review
+    // item 6): reserve_or_retry checks capacity and claims under one lock;
+    // on a lost race it re-resolves once against fresh counts. If that also
+    // fails, 429.
+    let (fleet_target, mut slot_reservation) = match reserve_or_retry(
+        &state,
+        &route_request,
+        fleet_target,
+    ) {
+        SlotClaim::Claimed(target, res) => (Some(target), Some(res)),
+        SlotClaim::Retried(target, res) => (Some(target), Some(res)),
+        SlotClaim::NoTarget => (None, None),
+        SlotClaim::Capacity(cap) => {
+            tracing::warn!(
+                endpoint = "messages",
+                role_backends = ?cap.role_backends,
+                retry_after_secs = cap.retry_after_secs,
+                "rejecting request: slot race lost and all role backends at capacity"
             );
-            Some(state.live_status.reserve_slot(&target.backend.id, queued))
+            let mut resp = anthropic::error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "fleet_capacity_exhausted",
+                cap.to_string(),
+            );
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                cap.retry_after_secs.to_string().parse().unwrap(),
+            );
+            return resp;
         }
-        None => None,
     };
 
     let (route, upstream_endpoint, effective_prefix_mode, sanitize_for_litellm, fleet_metadata) =

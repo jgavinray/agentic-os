@@ -287,6 +287,11 @@ pub struct BackendConfig {
     /// estimates before the control plane has learned a rate from real traffic.
     #[serde(default)]
     pub prefill_tokens_per_sec: Option<f64>,
+    /// Observed decode speed (tokens/sec) used to seed live decode-rate
+    /// estimates before the control plane has learned a rate from real
+    /// traffic (swarm review item 4).
+    #[serde(default)]
+    pub decode_tokens_per_sec: Option<f64>,
     /// Maximum concurrent in-flight requests this backend can make progress on. Requests
     /// routed past this limit queue behind each other at the engine, so the router treats
     /// the backend as full (sticky affinity included). `None` means unlimited.

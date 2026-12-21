@@ -82,6 +82,15 @@ pub(crate) async fn handle_anthropic_non_streaming(
     crate::vllm_metrics::inject_anthropic_cache_usage(&mut val, provider_cache);
     record_json_success_capture(state, capture, &val).await;
     record_success_usage(state, &usage, &model, &namespace, &repo);
+    // Learn decode speed on the non-streaming path too (swarm review item
+    // 4): generated tokens over total latency. Coarser than the streaming
+    // variant (includes prefill) but still a valid lower bound that keeps
+    // the rate off the default.
+    if let Some(backend_id) = route.selected_route.strip_prefix("fleet:") {
+        state
+            .live_status
+            .learn_decode_rate(backend_id, usage.generated_tokens as usize, dispatch.latency_ms.max(0) as u64);
+    }
 
     let assistant_content = extract_assistant_from_anthropic_response(&val);
     // Tool results live in the incoming request's messages (role=user with

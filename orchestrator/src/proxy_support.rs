@@ -81,6 +81,38 @@ pub(crate) fn payload_has_tool_results(payload: &Value) -> bool {
         })
 }
 
+/// Deterministic UUID from arbitrary byte parts (sha256, first 16 bytes).
+/// Used to derive stable affinity keys from non-UUID strings.
+pub(crate) fn seeded_uuid(parts: &[&[u8]]) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+        hasher.update(b"\x1e");
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Uuid::from_bytes(bytes)
+}
+
+/// Swarm review item 9: the sticky affinity key combines the agent id with
+/// the conversation key. Two parallel subagents sending the same opening
+/// prompt (same system + first user message) previously hashed to the same
+/// key and shared affinity; scoping by agent id keeps their trajectories
+/// independent. `agent_id` absent keeps the raw key (single-agent flows).
+pub(crate) fn agent_scoped_sticky_key(
+    agent_id: Option<&str>,
+    conversation_id: Option<uuid::Uuid>,
+    payload: &Value,
+) -> Option<uuid::Uuid> {
+    let base = conversation_id.or_else(|| conversation_sticky_key(payload))?;
+    match agent_id {
+        Some(agent) => Some(seeded_uuid(&[agent.as_bytes(), base.as_bytes()])),
+        None => Some(base),
+    }
+}
+
 pub(crate) fn conversation_sticky_key(payload: &Value) -> Option<uuid::Uuid> {
     use sha2::{Digest, Sha256};
 
@@ -243,8 +275,46 @@ pub(crate) async fn dispatch_non_streaming_raw(
 
 #[cfg(test)]
 mod tests {
-    use super::{conversation_sticky_key, payload_has_tool_results};
+    use super::{
+        agent_scoped_sticky_key, conversation_sticky_key, payload_has_tool_results, seeded_uuid,
+    };
     use serde_json::json;
+
+    #[test]
+    fn agent_scoped_sticky_key_separates_parallel_agents_with_same_prompt() {
+        // Swarm review item 9: two parallel subagents sending the identical
+        // opening prompt previously hashed to the same sticky key and shared
+        // affinity. Scoping by agent id keeps them independent.
+        let payload = json!({
+            "messages": [
+                {"role": "user", "content": "Review this code"}
+            ]
+        });
+        let a = agent_scoped_sticky_key(Some("agent-alpha"), None, &payload).unwrap();
+        let b = agent_scoped_sticky_key(Some("agent-beta"), None, &payload).unwrap();
+        assert_ne!(a, b);
+        // Same agent, same prompt → stable key across turns.
+        let a2 = agent_scoped_sticky_key(Some("agent-alpha"), None, &payload).unwrap();
+        assert_eq!(a, a2);
+        // Explicit conversation id beats the prompt hash; agent scoping
+        // still applies on top.
+        let conv = uuid::Uuid::new_v4();
+        let c1 = agent_scoped_sticky_key(Some("agent-alpha"), Some(conv), &payload).unwrap();
+        let c2 = agent_scoped_sticky_key(Some("agent-beta"), Some(conv), &payload).unwrap();
+        assert_ne!(c1, c2);
+        // No agent id → raw conversation key (single-agent flows unchanged).
+        let raw = agent_scoped_sticky_key(None, Some(conv), &payload).unwrap();
+        assert_eq!(raw, conv);
+    }
+
+    #[test]
+    fn seeded_uuid_is_deterministic_and_part_sensitive() {
+        let a = seeded_uuid(&[b"alpha", b"conv"]);
+        let a2 = seeded_uuid(&[b"alpha", b"conv"]);
+        let b = seeded_uuid(&[b"beta", b"conv"]);
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn conversation_sticky_key_is_stable_across_turns_and_isolates_new_conversations() {
