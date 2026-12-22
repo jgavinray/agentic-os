@@ -2323,6 +2323,20 @@ fn cooldown_clamps_agent_base_below_heavy() {
 }
 
 #[test]
+fn lone_user_dissatisfied_never_escalates_compute() {
+    let mut signals = TrajectorySignals::default();
+    signals.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        user_dissatisfied: true,
+        ..Default::default()
+    });
+    let dec = evaluate_escalation(FleetRole::Coder, ReasoningEffort::Medium, &signals, &[]);
+    assert_eq!(dec.role, FleetRole::Coder, "reason was {}", dec.reason);
+    assert_eq!(dec.effort, ReasoningEffort::Medium, "reason was {}", dec.reason);
+    assert!(!dec.escalated, "reason was {}", dec.reason);
+    assert!(!dec.reason.contains("typesafe_user_dissatisfied"));
+}
+
+#[test]
 fn cooldown_heavy_floor_from_risk_profile_still_promotes() {
     // Hysteresis yields to an explicit operator demand: a risk profile with
     // min_role = Heavy floors Heavy even during the cooldown.
