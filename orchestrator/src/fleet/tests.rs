@@ -2403,6 +2403,7 @@ fn peer_switch_turn_stays_same_role_when_peer_healthy() {
 
 #[test]
 fn scope_creep_nudge_text_handles_any_path_count() {
+    use super::escalation::scope_creep_nudge_text;
     // Regression (PR #19 live deploy): the first inline version sliced
     // `drifted_paths[..5]`, panicking whenever fewer than 5 paths were
     // present — the common case, caught only by live verification. The

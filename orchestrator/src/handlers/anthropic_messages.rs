@@ -508,7 +508,7 @@ pub async fn messages(
     }
     // Closed-loop scope-creep correction (mirrors chat_completions): a
     // one-line tail nudge on the CURRENT tier, never an escalation.
-    let scope_creep_nudge = crate::fleet::scope_creep_nudge_text(
+    let scope_creep_nudge = crate::fleet::escalation::scope_creep_nudge_text(
         trajectory_signals.scope_creep_flagged,
         &trajectory_signals.drifted_paths,
     );

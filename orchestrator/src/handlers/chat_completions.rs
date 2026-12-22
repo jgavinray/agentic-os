@@ -554,7 +554,7 @@ pub async fn chat_completions(
     // `flag_scope_creep` and the ScopeDriftWatchdog's `drifted_paths` back
     // to the model as a one-line tail nudge on the CURRENT tier. This is a
     // lightweight correction, never a tier escalation.
-    let scope_creep_nudge = crate::fleet::scope_creep_nudge_text(
+    let scope_creep_nudge = crate::fleet::escalation::scope_creep_nudge_text(
         trajectory_signals.scope_creep_flagged,
         &trajectory_signals.drifted_paths,
     );
