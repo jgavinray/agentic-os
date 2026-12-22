@@ -2400,3 +2400,31 @@ fn peer_switch_turn_stays_same_role_when_peer_healthy() {
     assert_eq!(turn.role, FleetRole::Coder);
     assert!(turn.escalation.peer_switch);
 }
+
+#[test]
+fn scope_creep_nudge_text_handles_any_path_count() {
+    // Regression (PR #19 live deploy): the first inline version sliced
+    // `drifted_paths[..5]`, panicking whenever fewer than 5 paths were
+    // present — the common case, caught only by live verification. The
+    // helper must accept 0..=many paths without panicking.
+    let one = vec!["/etc/hosts".to_string()];
+    assert!(scope_creep_nudge_text(true, &one)
+        .unwrap()
+        .contains("/etc/hosts"));
+    let four: Vec<String> = (0..4).map(|i| format!("p{i}")).collect();
+    let nudge = scope_creep_nudge_text(true, &four).unwrap();
+    assert!(nudge.contains("p0") && nudge.contains("p3"));
+    // Exactly 5 (the old slice's only non-panicking case) still works.
+    let five: Vec<String> = (0..5).map(|i| format!("p{i}")).collect();
+    assert!(scope_creep_nudge_text(true, &five).unwrap().contains("p4"));
+    // More than 5: capped at 5.
+    let seven: Vec<String> = (0..7).map(|i| format!("p{i}")).collect();
+    let capped = scope_creep_nudge_text(true, &seven).unwrap();
+    assert!(capped.contains("p4"));
+    assert!(!capped.contains("p5"));
+    // Flag only, no paths: flag-only phrasing, no panic.
+    let flagged_only = scope_creep_nudge_text(true, &[]).unwrap();
+    assert!(flagged_only.contains("flagged for scope creep"));
+    // Neither signal: no nudge at all.
+    assert!(scope_creep_nudge_text(false, &[]).is_none());
+}

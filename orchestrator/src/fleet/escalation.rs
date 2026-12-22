@@ -87,6 +87,34 @@ pub struct TrajectorySignals {
     pub drifted_paths: Vec<String>,
 }
 
+/// Build the closed-loop scope-creep tail nudge from the parsed signals.
+/// Shared by both request handlers so the text (and its bounds handling)
+/// stay identical. Pure: given the flag and paths, returns the nudge or
+/// None when neither signal is present.
+///
+/// Regression note (PR #19 live deploy): the first inline version sliced
+/// `drifted_paths[..5]`, which panics when fewer than 5 paths are present
+/// — the common case caught only by live verification.
+pub(crate) fn scope_creep_nudge_text(
+    scope_creep_flagged: bool,
+    drifted_paths: &[String],
+) -> Option<String> {
+    if !scope_creep_flagged && drifted_paths.is_empty() {
+        return None;
+    }
+    let paths = drifted_paths
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(if drifted_paths.is_empty() {
+        "[agentic-os] Scope check: your previous turn was flagged for scope creep. Stay strictly within the asked files/goal, do not modify or delete unrelated files, and revert any off-scope edits before finishing.".to_string()
+    } else {
+        format!("[agentic-os] Scope check: your previous turn drifted outside the requested scope (off-scope paths: {paths}). Stay strictly within the asked files/goal, do not modify or delete unrelated files, and revert any off-scope edits before finishing.")
+    })
+}
+
 impl TrajectorySignals {
     /// Peer-switch eligibility (bounded-unblock rule 2): the failing turn
     /// ran on a lower-tier backend and a peer switch has not been tried yet

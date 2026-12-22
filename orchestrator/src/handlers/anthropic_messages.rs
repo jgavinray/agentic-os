@@ -508,24 +508,10 @@ pub async fn messages(
     }
     // Closed-loop scope-creep correction (mirrors chat_completions): a
     // one-line tail nudge on the CURRENT tier, never an escalation.
-    let scope_creep_nudge = if trajectory_signals.scope_creep_flagged
-        || !trajectory_signals.drifted_paths.is_empty()
-    {
-        let paths = trajectory_signals
-            .drifted_paths
-            .iter()
-            .take(5)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        Some(if trajectory_signals.drifted_paths.is_empty() {
-            "[agentic-os] Scope check: your previous turn was flagged for scope creep. Stay strictly within the asked files/goal, do not modify or delete unrelated files, and revert any off-scope edits before finishing.".to_string()
-        } else {
-            format!("[agentic-os] Scope check: your previous turn drifted outside the requested scope (off-scope paths: {paths}). Stay strictly within the asked files/goal, do not modify or delete unrelated files, and revert any off-scope edits before finishing.")
-        })
-    } else {
-        None
-    };
+    let scope_creep_nudge = crate::fleet::scope_creep_nudge_text(
+        trajectory_signals.scope_creep_flagged,
+        &trajectory_signals.drifted_paths,
+    );
     if let Some(nudge) = scope_creep_nudge.as_deref() {
         if strict_prefix {
             crate::system_context::append_user_tail_context_anthropic(&mut req, nudge);
