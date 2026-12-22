@@ -417,6 +417,13 @@ fn spawn_typesafe_post_turn_evaluation(
                     "request_accomplished": decision.request_accomplished,
                     "request_accomplished_probability": decision.request_accomplished_probability,
                     "escalated": escalated,
+                    // Objective items 5b+6: the simple verdict + reason, and
+                    // the routing decision this judgment evaluates, so the
+                    // judgment links to the request it judged.
+                    "verdict": crate::typesafe_judge::openjev_shadow::post_turn_verdict(&decision).0,
+                    "verdict_reason": crate::typesafe_judge::openjev_shadow::post_turn_verdict(&decision).1,
+                    "judged_backend_id": backend_id,
+                    "judged_model": model,
                 })),
                     correlation_id: trajectory_id.or(correlation_id),
                     parent_event_id: request_event_id,
@@ -469,6 +476,18 @@ async fn persist_stream_trajectory_response(
             if let Ok(val) = serde_json::to_value(anomaly) {
                 obj.insert("stream_loop_anomaly".to_string(), val);
             }
+        }
+    }
+    // Objective item 6: carry the routing decision (backend, role, reason,
+    // score, identity) onto the assistant event so one row answers "which
+    // model, why, how fast, how many tokens" without a join.
+    if let Some(obj) = metadata.as_object_mut() {
+        if let Some(fleet) = completion
+            .request_metadata
+            .as_ref()
+            .and_then(|m| m.get("fleet_routing"))
+        {
+            obj.insert("fleet_routing".to_string(), fleet.clone());
         }
     }
     let assistant_event_id = persist_model_response_event(

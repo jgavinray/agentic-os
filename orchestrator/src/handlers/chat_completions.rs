@@ -98,9 +98,21 @@ pub async fn chat_completions(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
+    // Objective item 2: a name is only an explicit demand when it resolves
+    // to a backend OTHER than the default backend. The default name, its
+    // aliases (glm205, glm53-flash, GLM-5.3-Flash-EXL3-2.05,
+    // zai-org/GLM-5.3-Flash), and the backend id all resolve to the default
+    // backend and route by role — most swarm clients send one of those.
+    let default_backend_id = state.fleet.default_backend_id(&state.default_model);
+    let resolves_to_default = state
+        .fleet
+        .backend_id_for_model(requested_model_raw)
+        .map(|bid| bid == default_backend_id)
+        .unwrap_or(false);
     let model_explicit = !requested_model_raw.is_empty()
         && requested_model_raw != "auto"
-        && !requested_model_raw.eq_ignore_ascii_case(&state.default_model);
+        && !requested_model_raw.eq_ignore_ascii_case(&state.default_model)
+        && !resolves_to_default;
     let requested_model = if requested_model_raw.is_empty() {
         state.default_model.clone()
     } else {
@@ -141,6 +153,28 @@ pub async fn chat_completions(
             });
     let msg_loop = crate::loop_guard::detect_message_history_loop(&payload, false);
     trajectory_signals.merge_message_loop(&msg_loop);
+    // Objective item 5: the OpenJev shadow judge's pre-route classification
+    // from an earlier turn of this trajectory steers role selection (below
+    // the confidence threshold or stale -> ignored). The judge never runs on
+    // the critical path: the hint is a map read; the classification itself
+    // ran in the background after the previous turn.
+    if let Some(tid) = active_trajectory_id {
+        if let Some(hint) = state.typesafe_judge.as_ref().and_then(|j| j.role_hint(tid)) {
+            trajectory_signals.merge_judge_signals(
+                crate::typesafe_judge::JudgeEscalationSignals {
+                    suggested_role: Some(hint.role),
+                    task_kind_probability: Some(hint.probability),
+                    ..Default::default()
+                },
+            );
+            tracing::debug!(
+                trajectory_id = %tid,
+                role = hint.role.as_str(),
+                probability = hint.probability,
+                "judge role hint applied to routing"
+            );
+        }
+    }
     if let Some(judge) = state.typesafe_judge.as_ref() {
         if judge.should_run_pre_route(&repo, &payload, false, &trajectory_signals) {
             match judge
@@ -640,9 +674,6 @@ pub async fn chat_completions(
         .as_ref()
         .map(|r| r.queued())
         .unwrap_or((0.0, 0.0));
-    if let Some(reservation) = slot_reservation.as_mut() {
-        reservation.take_over();
-    }
     let live_guard = state.live_status.begin_request(
         &repo,
         &task,
@@ -655,7 +686,18 @@ pub async fn chat_completions(
         feedback_meta.estimated_prompt_tokens,
         Some(route.selection_reason.clone()),
         reserved_queued,
+        slot_reservation.as_mut(),
     );
+
+    // Objective item 3: non-streaming requests drain prefill on a schedule
+    // (no mid-flight signal); streaming drains at first token.
+    if !is_stream {
+        if let Some(tokens) = feedback_meta.estimated_prompt_tokens {
+            state
+                .live_status
+                .schedule_prefill_drain(live_guard.request_id(), tokens);
+        }
+    }
 
     if is_stream {
         return handle_streaming(
@@ -770,12 +812,21 @@ pub(crate) fn reserve_or_retry(
     {
         return SlotClaim::Claimed(target, res);
     }
-    // Lost the race: re-resolve against fresh counts (reservations count as
-    // in-flight, so the filled backend is excluded).
+    // Lost the race: re-resolve against fresh counts AND fresh load (the
+    // original snapshot predates the burst that filled this backend;
+    // reservations count as in-flight so the filled backend is excluded and
+    // its queued tokens are visible to the score).
     let fresh_counts = state.live_status.in_flight_counts();
+    let fresh_load = state
+        .live_status
+        .load_snapshot(fleet_concurrency_map(&state.fleet));
+    let fresh_request = crate::fleet::RouteRequest {
+        load: fresh_load,
+        ..route_request.clone()
+    };
     match state
         .fleet
-        .resolve_with_load(route_request, &fresh_counts)
+        .resolve_with_load(&fresh_request, &fresh_counts)
     {
         Ok(Some(retry_target)) => {
             let retry_queued = queued_for(&retry_target);

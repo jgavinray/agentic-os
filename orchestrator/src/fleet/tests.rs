@@ -216,6 +216,91 @@ fn adapter_configures_qwen38_flash_thinking_budget() {
 }
 
 #[test]
+fn turn_two_ledgers_only_uncached_remainder_not_zero_not_whole_prompt() {
+    // Objective item 1: finalize_target must read the cached prefix BEFORE
+    // set_sticky overwrites the sticky entry. Turn 1 prompt = 2,000 tokens
+    // (now held in the backend's KV cache); turn 2 prompt = 3,000 tokens,
+    // of which the first 2,000 are the cached prefix. The resolved target
+    // must report cached_prefix_tokens = 2,000 — not 0 (the old bug, read
+    // after set_sticky) and not 3,000 (the whole prompt).
+    let fleet = sample_soe_fleet();
+    let cfg = FleetConfig {
+        backends: vec![fleet.backends[1].clone()],
+        default_prefix_mode: Some(PrefixMode::Strict),
+        risk_profiles: vec![],
+        role_output_caps: std::collections::HashMap::new(),
+    };
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    // estimate_prompt_tokens = chars * 2 / 7, so 7,000 chars ≈ 2,000 tokens
+    // and 10,500 chars ≈ 3,000 tokens.
+    let turn1_payload =
+        json!({"messages": [{"role": "user", "content": "x".repeat(7_000)}]});
+    let turn2_payload = json!({"messages": [{"role": "user", "content": format!(
+        "{}{}",
+        "x".repeat(7_000),
+        "y".repeat(3_500)
+    )}]});
+
+    // Turn 1: ~2,000-token prompt resolved and pinned.
+    let turn1 = router
+        .resolve_with_load(
+            &RouteRequest {
+                is_default_model: None,
+                expected_output_tokens: None,
+                load: LoadSnapshot::default(),
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: Some(tid),
+                user_content: "continue",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &turn1_payload,
+                is_anthropic_endpoint: false,
+            },
+            &HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+    // Turn 1 has no cached prefix: everything is cold.
+    assert_eq!(turn1.cached_prefix_tokens, 0);
+    let turn1_prompt = turn1.estimated_prompt_tokens;
+    assert!(turn1_prompt >= 1_990 && turn1_prompt <= 2_010, "turn 1 prompt ≈ 2,000 tokens, got {turn1_prompt}");
+
+    // Turn 2: 3,000-token prompt on the same trajectory. The backend holds
+    // turn 1's 2,000 tokens; only the 1,000-token remainder is uncached.
+    let turn2 = router
+        .resolve_with_load(
+            &RouteRequest {
+                is_default_model: None,
+                expected_output_tokens: None,
+                load: LoadSnapshot::default(),
+                requested_model: Some("auto"),
+                explicit_backend_id: None,
+                trajectory_id: Some(tid),
+                user_content: "continue further",
+                intent: Some(RequestIntent::Implement),
+                recommended_route: None,
+                base_effort: ReasoningEffort::Medium,
+                signals: &TrajectorySignals::default(),
+                payload: &turn2_payload,
+                is_anthropic_endpoint: false,
+            },
+            &HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        turn2.cached_prefix_tokens, turn1_prompt,
+        "turn 2 must report the previous turn's prompt as the cached prefix — not 0 (read-after-set_sticky bug) and not the whole turn-2 prompt"
+    );
+    assert!(turn2.estimated_prompt_tokens > turn1_prompt);
+    assert!(turn2.estimated_prompt_tokens >= 2_990 && turn2.estimated_prompt_tokens <= 3_010);
+}
+
+#[test]
 fn kv_affinity_rewards_backend_holding_warm_prefix_over_busier_peer() {
     // Two Agent-role backends, the first configured is also the one with more
     // in-flight load. Bare load balancing would pick the second; but the
@@ -794,6 +879,134 @@ fn adapter_handles_tensorfold_dsv41_effort_and_anthropic_top_k() {
 }
 
 #[test]
+#[test]
+fn retry_after_jitter_varies_between_one_and_three_seconds() {
+    // Objective item 4: flat 1–3 s jitter so a swarm rejected together does
+    // not retry in lockstep. Sample the jitter across many calls: every
+    // value must land in [base+1, base+3] and the spread must be non-zero.
+    let mut seen = std::collections::HashSet::new();
+    for base in [0u64, 1, 5, 120] {
+        for _ in 0..64 {
+            let v = super::router::retry_after_with_jitter(base);
+            assert!(
+                (base + 1..=base + 3).contains(&v),
+                "jittered retry {v} out of range for base {base}"
+            );
+            seen.insert(v);
+        }
+    }
+    assert!(
+        seen.len() >= 2,
+        "jitter must actually vary (saw {seen:?})"
+    );
+}
+
+#[test]
+fn wait_divides_by_busy_slots_not_max_in_flight() {
+    // Objective item 3: one queued request on a cap-3 backend must not look
+    // 3x faster than it is — the wait divides by the slots ACTUALLY busy.
+    let fleet = sample_soe_fleet();
+    let cfg = FleetConfig {
+        backends: vec![fleet.backends[0].clone()],
+        default_prefix_mode: Some(PrefixMode::Strict),
+        risk_profiles: vec![],
+        role_output_caps: std::collections::HashMap::new(),
+    };
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tuning = FleetTuning::default();
+    let mut queued = std::collections::HashMap::new();
+    // 6,000 decode tokens at 60 tok/s = 100 s of work.
+    queued.insert("glm53-flash".to_string(), (0.0, 6_000.0));
+    let mut concurrency = std::collections::HashMap::new();
+    concurrency.insert("glm53-flash".to_string(), 3);
+    let mut busy_one = std::collections::HashMap::new();
+    busy_one.insert("glm53-flash".to_string(), 1);
+    let mut busy_three = std::collections::HashMap::new();
+    busy_three.insert("glm53-flash".to_string(), 3);
+
+    let snapshot_one = LoadSnapshot {
+        queued_tokens: queued.clone(),
+        prefill_rates: Default::default(),
+        decode_rates: Default::default(),
+        concurrency: concurrency.clone(),
+        busy_slots: busy_one,
+    };
+    let snapshot_three = LoadSnapshot {
+        queued_tokens: queued,
+        prefill_rates: Default::default(),
+        decode_rates: Default::default(),
+        concurrency,
+        busy_slots: busy_three,
+    };
+    // 100 s of work draining through 1 busy slot ≈ 100 s; through 3 ≈ 33 s.
+    let wait_one = snapshot_one.wait_seconds("glm53-flash", &tuning);
+    let wait_three = snapshot_three.wait_seconds("glm53-flash", &tuning);
+    assert!((wait_one - 100.0).abs() < 1.0, "wait_one = {wait_one}");
+    assert!(
+        (wait_three - 33.4).abs() < 1.0,
+        "wait_three = {wait_three}"
+    );
+    assert!(wait_one > wait_three * 2.5);
+}
+
+#[test]
+fn default_backend_aliases_resolve_to_default_and_route_by_role() {
+    // Objective item 2: every name that resolves to the default backend —
+    // the default model string itself, its model name, and the backend id —
+    // must resolve to the default backend id (and therefore be treated as
+    // not-explicit by the handlers, routing by role). A different backend's
+    // name must resolve elsewhere and stay an explicit demand.
+    let fleet = sample_soe_fleet();
+    let cfg = FleetConfig {
+        backends: fleet.backends.clone(),
+        default_prefix_mode: Some(PrefixMode::Strict),
+        risk_profiles: vec![],
+        role_output_caps: std::collections::HashMap::new(),
+    };
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    // The sample fleet's glm53-flash backend (model "zai-org/GLM-5.3-Flash").
+    let glm_backend = fleet
+        .backends
+        .iter()
+        .find(|b| b.id == "glm53-flash")
+        .unwrap()
+        .clone();
+    assert_eq!(router.default_backend_id("glm53-flash"), glm_backend.id);
+
+    for name in [
+        "glm53-flash",                    // the default model string
+        glm_backend.id.as_str(),          // the backend id
+        "zai-org/GLM-5.3-Flash",          // the backend's model name
+        "GLM53-FLASH",                    // case-insensitive id match
+    ] {
+        assert_eq!(
+            router.backend_id_for_model(name).as_deref(),
+            Some(glm_backend.id.as_str()),
+            "alias '{name}' must resolve to the default backend"
+        );
+    }
+
+    // A different backend's name resolves elsewhere: still explicit.
+    let other_id = fleet
+        .backends
+        .iter()
+        .find(|b| b.id != glm_backend.id)
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        router.backend_id_for_model(&other_id).as_deref(),
+        Some(other_id.as_str())
+    );
+    assert_ne!(other_id, glm_backend.id);
+
+    // A stale DEFAULT_MODEL that resolves nowhere falls back to the first
+    // configured backend, so its aliases still route by role.
+    assert_eq!(
+        router.default_backend_id("no-such-model"),
+        fleet.backends[0].id
+    );
+}
 fn busy_aware_coder_sharing_and_critic_escalation_work_on_live_fleet() {
     let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
     let router = FleetRouter::new(cfg.clone(), PrefixMode::Strict);

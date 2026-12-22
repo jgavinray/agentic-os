@@ -149,5 +149,13 @@ pub fn model_response_metadata(
         metadata["trajectory_id"] = json!(trajectory.trajectory_id);
         metadata["attempt_index"] = json!(trajectory.attempt_index);
     }
+    // Objective item 6: carry the routing decision onto the response event
+    // so one row answers "which model, why, how fast, how many tokens".
+    if let Some(fleet) = sampling_metadata
+        .as_ref()
+        .and_then(|m| m.get("fleet_routing"))
+    {
+        metadata["fleet_routing"] = fleet.clone();
+    }
     metadata
 }

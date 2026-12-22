@@ -14,7 +14,11 @@
         "zai-org/GLM-5.3-Flash"
       ],
       "family": "glm53_flash",
-      "roles": ["coder", "fast", "agent"],
+      "roles": [
+        "coder",
+        "fast",
+        "agent"
+      ],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://192.168.0.43:8020/metrics",
       "max_model_len": 524288,
@@ -25,7 +29,8 @@
       "max_top_k": 56,
       "prefill_tokens_per_sec": 2400,
       "supports_anthropic_messages": true,
-      "enabled": true
+      "enabled": true,
+      "decode_tokens_per_sec": 150
     },
     {
       "id": "tensorfold-dsv41-halo1",
@@ -40,7 +45,9 @@
         "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       ],
       "family": "deepseek_v41_flash",
-      "roles": ["critic"],
+      "roles": [
+        "critic"
+      ],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://100.99.40.19:18080/metrics",
       "max_model_len": 399342,
@@ -54,7 +61,8 @@
       "max_output_tokens": 16384,
       "high_context_effort_threshold_tokens": 150000,
       "supports_anthropic_messages": true,
-      "enabled": true
+      "enabled": true,
+      "decode_tokens_per_sec": 80
     },
     {
       "id": "tensorfold-glm53",
@@ -69,7 +77,9 @@
         "zai-org/GLM-5.3"
       ],
       "family": "glm53",
-      "roles": ["heavy"],
+      "roles": [
+        "heavy"
+      ],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://192.168.0.33:8888/metrics",
       "max_model_len": 499712,
@@ -78,7 +88,8 @@
       "default_temperature": 0.7,
       "min_temperature": 0.6,
       "supports_anthropic_messages": false,
-      "enabled": true
+      "enabled": true,
+      "decode_tokens_per_sec": 25
     },
     {
       "id": "tensorfold-qwen4-35b",
@@ -93,7 +104,11 @@
         "local-qwen4/Qwen4-35B-FP8"
       ],
       "family": "qwen4",
-      "roles": ["coder", "fast", "agent"],
+      "roles": [
+        "coder",
+        "fast",
+        "agent"
+      ],
       "prefix_mode": "strict",
       "vllm_metrics_url": "http://192.168.0.180:8888/metrics",
       "max_model_len": 524288,
@@ -103,21 +118,48 @@
       "default_top_k": 40,
       "max_top_k": 56,
       "supports_anthropic_messages": true,
-      "enabled": true
+      "enabled": true,
+      "decode_tokens_per_sec": 75
     }
   ],
   "risk_profiles": [
     {
       "name": "infra_and_concurrency",
-      "path_patterns": ["migrations/**", "kernel/**", "drivers/**", "docker-compose*"],
-      "text_patterns": ["roce", "nccl", "cudagraph", "spinlock", "drop table", "rm -rf"],
+      "path_patterns": [
+        "migrations/**",
+        "kernel/**",
+        "drivers/**",
+        "docker-compose*"
+      ],
+      "text_patterns": [
+        "roce",
+        "nccl",
+        "cudagraph",
+        "spinlock",
+        "drop table",
+        "rm -rf"
+      ],
       "min_role": "agent",
       "min_effort": "high"
     },
     {
       "name": "security_and_auth",
-      "path_patterns": ["auth.rs", "policy/**", "secrets/**"],
-      "text_patterns": ["credential", "auth token", "api_key", "jwt", "oauth", "privilege escalation", "cve-", "exploit", "rbac"],
+      "path_patterns": [
+        "auth.rs",
+        "policy/**",
+        "secrets/**"
+      ],
+      "text_patterns": [
+        "credential",
+        "auth token",
+        "api_key",
+        "jwt",
+        "oauth",
+        "privilege escalation",
+        "cve-",
+        "exploit",
+        "rbac"
+      ],
       "min_role": "heavy",
       "min_effort": "high"
     }

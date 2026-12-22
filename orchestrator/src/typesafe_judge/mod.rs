@@ -19,7 +19,9 @@ pub use decision::{
     JudgeEscalationSignals, PostTurnDecision, PreRouteDecision, SystemOneAnswer,
     SystemOneResponse, SystemOneUsage, TrajectoryReviewDecision,
 };
-pub use openjev_shadow::{OpenJevShadowClient, OpenJevShadowConfig, ShadowEvalContext};
+pub use openjev_shadow::{
+    OpenJevShadowClient, OpenJevShadowConfig, RoleHint, ShadowEvalContext,
+};
 pub use questions::CHOICE_MIN_PROBABILITY;
 use questions::NOUL_YES_THRESHOLD;
 pub use questions::{
@@ -208,6 +210,15 @@ impl TypeSafeJudge {
 
     pub fn model(&self) -> &str {
         &self.config.model
+    }
+
+    /// Objective item 5: cached pre-route role hint for a trajectory, from
+    /// the OpenJev shadow worker (None when unjudged, stale, or below the
+    /// confidence threshold). Never blocks: it is a map read.
+    pub fn role_hint(&self, trajectory_id: Uuid) -> Option<crate::typesafe_judge::RoleHint> {
+        self.openjev_shadow
+            .as_ref()
+            .and_then(|shadow| shadow.role_hint(trajectory_id))
     }
 
     pub fn openjev_shadow_url(&self) -> Option<&str> {

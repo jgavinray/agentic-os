@@ -37,16 +37,23 @@ pub(crate) async fn handle_openai_non_streaming(
         Ok((val, latency_ms)) => {
             record_json_success_capture(state, capture, &val).await;
             let usage = TokenUsage::from_openai_value(&val);
-            // Learn decode speed on the non-streaming path too (swarm review
-            // item 4): generated tokens over total latency. Coarser than the
-            // streaming variant (includes prefill) but still a valid lower
-            // bound that keeps the rate off the default.
+            // Objective item 3: learn decode rate from GENERATION time only,
+            // excluding prefill. Non-streaming latency includes prefill, so
+            // subtract the estimated prefill time (prompt tokens / learned or
+            // seeded prefill rate) before computing tok/s.
             if let Some(route) = finalizer.attempt().selected_route.as_deref() {
                 if let Some(backend_id) = route.strip_prefix("fleet:") {
+                    let prompt_tokens = usage.processed_tokens as usize;
+                    let prefill_rate = state
+                        .live_status
+                        .prefill_rate(backend_id)
+                        .unwrap_or(crate::fleet::DEFAULT_PREFILL_RATE);
+                    let prefill_ms = (prompt_tokens as f64 / prefill_rate.max(1.0)) * 1000.0;
+                    let gen_ms = (latency_ms.max(0) as f64 - prefill_ms).max(0.0) as u64;
                     state.live_status.learn_decode_rate(
                         backend_id,
                         usage.generated_tokens as usize,
-                        latency_ms.max(0) as u64,
+                        gen_ms,
                     );
                 }
             }

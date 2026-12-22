@@ -162,6 +162,9 @@ pub(crate) async fn handle_streaming(
         let mut watchdog = StreamLoopWatchdog::new();
         let mut tx_opt = Some(done_tx);
         let mut first_seen = false;
+        // Running text-token count for the streaming decode drain (objective
+        // item 3).
+        let mut decode_tokens_seen = 0usize;
         let mut first_token_at = None;
         let mut finalized = false;
         let mut last_visible_progress_at = std::time::Instant::now();
@@ -198,6 +201,10 @@ pub(crate) async fn handle_streaming(
                                 live_guard.mark_first_token();
                             }
                             if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
+                            // Objective item 3: drain decode tokens from the
+                            // queue ledger as they stream.
+                            decode_tokens_seen += crate::live_status::openai_sse_chunk_text_tokens(&b);
+                            live_guard.drain_decode_progress(decode_tokens_seen);
                             if let Some(detection) = watchdog.ingest_openai_sse_chunk(&b) {
                                 finalized = true;
                                 let anomaly = StreamLoopAnomaly {
