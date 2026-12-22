@@ -12,6 +12,7 @@ pub use config::{
     PrefixMode, ReasoningEffort, RiskProfile,
 };
 pub use escalation::{evaluate_escalation, EscalationDecision, TrajectorySignals};
+pub(crate) use escalation::scope_creep_nudge_text;
 pub use router::HEAVY_STEPDOWN_COOLDOWN_TURNS;
 pub use router::{
     CapacityExhausted, DEFAULT_PREFILL_RATE, FleetRouter, FleetTuning, KvGuardError, LoadSnapshot,
