@@ -1,4 +1,6 @@
 use crate::db;
+use std::sync::Arc;
+use uuid::Uuid;
 use crate::event_capture::{
     capture_tool_results_background, persist_exchange_with_metadata, persist_model_response_event,
 };
@@ -561,4 +563,134 @@ async fn persist_stream_exchange(
         }
         Err(e) => tracing::warn!("stream: find_or_create_session failed: {e}"),
     }
+}
+/// Post-turn evaluation for NON-STREAMING completions (objective item 5b):
+/// the streaming path spawns this in `finalize_openai_stream_completion`,
+/// but `persist_openai_trajectory_response` / `persist_anthropic_trajectory_response`
+/// never did, so swarm tasks that don't stream got no judgment. Shares the
+/// evaluate + verdict-persist logic shape with the streaming spawn; reads
+/// routing identity from `request_metadata.fleet_routing`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_nonstreaming_post_turn_evaluation(
+    state: &Arc<AppState>,
+    session_id: Option<&str>,
+    trajectory_id: Option<Uuid>,
+    attempt_index: Option<i32>,
+    request_event_id: Option<Uuid>,
+    correlation_id: Option<Uuid>,
+    repo: &str,
+    user_content: &str,
+    assistant_content: &str,
+    val: &serde_json::Value,
+    is_anthropic: bool,
+    request_metadata: Option<&serde_json::Value>,
+) {
+    let Some(judge) = state.typesafe_judge.clone() else {
+        return;
+    };
+    if !judge.post_turn_enabled(repo) {
+        return;
+    }
+    let endpoint = if is_anthropic {
+        "messages"
+    } else {
+        "chat/completions"
+    };
+    let tool_outputs = crate::typesafe_judge::extract_recent_tool_outputs(None, is_anthropic);
+    let stop_reason = crate::trajectory::model_finish_reason(val);
+    let fleet_meta = request_metadata.as_ref().and_then(|m| m.get("fleet_routing"));
+    let backend_id = fleet_meta
+        .and_then(|f| f.get("backend_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let model = fleet_meta
+        .and_then(|f| f.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&state.default_model)
+        .to_string();
+    let escalated = fleet_meta
+        .and_then(|f| f.get("escalated"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let state = state.clone();
+    let repo = repo.to_string();
+    let user_content = user_content.to_string();
+    let assistant_content = assistant_content.to_string();
+    let session_id = session_id.map(str::to_string);
+
+    tokio::spawn(async move {
+        let exchange_id = Uuid::new_v4();
+        let Ok(decision) = judge
+            .evaluate_post_turn(
+                state.capture_pool.as_ref(),
+                crate::typesafe_judge::PostTurnContext {
+                    exchange_id,
+                    attempt_id: None,
+                    session_id: session_id.as_deref(),
+                    trajectory_id,
+                    repo: &repo,
+                    endpoint,
+                    user_content: &user_content,
+                    assistant_content: &assistant_content,
+                    reasoning_tail: "",
+                    tool_outputs: &tool_outputs,
+                    stop_reason: stop_reason.as_deref(),
+                    backend_id: &backend_id,
+                    model: &model,
+                    escalated,
+                },
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(sid) = session_id else { return };
+        let (verdict, verdict_reason) = crate::typesafe_judge::openjev_shadow::post_turn_verdict(&decision);
+        let repo_for_log = repo.clone();
+        let summary = format!(
+            "non-streaming post-turn judgment (verdict={verdict}, outcome={}, accomplished={})",
+            decision.turn_outcome.as_deref().unwrap_or("unknown"),
+            decision.request_accomplished.as_deref().unwrap_or("unjudged"),
+        );
+        let req = AppendEventRequest {
+            session_id: sid,
+            repo,
+            actor: Some("orchestrator".to_string()),
+            event_type: "typesafe_post_turn_judgment".to_string(),
+            summary,
+            evidence: None,
+            metadata: Some(serde_json::json!({
+                "turn_outcome": decision.turn_outcome,
+                "verification_passed": decision.verification_passed,
+                "request_accomplished": decision.request_accomplished,
+                "request_accomplished_probability": decision.request_accomplished_probability,
+                "escalated": escalated,
+                "verdict": verdict,
+                "verdict_reason": verdict_reason,
+                "judged_backend_id": backend_id,
+                "judged_model": model,
+                "judgment_source": "non_streaming",
+            })),
+            correlation_id: trajectory_id.or(correlation_id),
+            parent_event_id: request_event_id,
+            trajectory_id,
+            attempt_index,
+            event_role: Some("judgment".to_string()),
+            task: None,
+            error_type: None,
+            error_description: None,
+        };
+        if let Err(e) = db::append_event_from_request(
+            &state.pool,
+            state.embedder.as_deref(),
+            state.qdrant_url.as_deref(),
+            &req,
+        )
+        .await
+        {
+            tracing::warn!("failed to persist non-streaming post-turn judgment for {repo_for_log}: {e}");
+        }
+    });
 }
