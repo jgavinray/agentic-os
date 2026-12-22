@@ -536,6 +536,7 @@ impl FleetRouter {
         let mut chosen: Option<&BackendConfig> = None;
         let mut busy_spillover = false;
         let mut selected_score_seconds: Option<f64> = None;
+        let mut sticky_preserved_at_tier = false;
         // Why candidates were excluded, so a None result can be attributed:
         // capacity exhaustion (429 + Retry-After is actionable) vs unhealthy
         // (circuit open) or KV-guard no-fit (retrying won't help) — external
@@ -543,6 +544,16 @@ impl FleetRouter {
         let mut capacity_blocked: Vec<String> = Vec::new();
         let mut unhealthy_or_unfit: Vec<String> = Vec::new();
 
+        // fix-escalation-tier-eviction plan: Pass A tries non-prev candidates
+        // first; Pass B (allow_prev) re-admits previous_sticky at the same
+        // tier when it is the only candidate, instead of skipping the role
+        // and downgrading to a lower tier (the 1-for-1 ping-pong root cause).
+        let allow_prev_passes: &[bool] = if previous_sticky.is_some() {
+            &[false, true]
+        } else {
+            &[true]
+        };
+        'primary: for &primary_allow_prev in allow_prev_passes {
         for role in escalation.role.fallback_order() {
             if escalation.break_sticky_affinity
                 && escalation.escalated
@@ -584,14 +595,23 @@ impl FleetRouter {
                 continue;
             }
 
-            let pool: Vec<&BackendConfig> = if let Some(ref prev) = previous_sticky {
+            // fix-escalation-tier-eviction plan: two-pass primary loop.
+            // Pass A (allow_prev=false) escapes the stuck backend within the
+            // tier; when that leaves an empty pool, Pass B (allow_prev=true)
+            // RE-ADMITS previous_sticky at the same tier instead of letting
+            // the loop `continue` and fall through to a lower tier — the old
+            // behavior caused the 1-for-1 Heavy<->Flash ping-pong.
+            let pool: Vec<&BackendConfig> = if primary_allow_prev {
+                candidates
+            } else if let Some(prev) = previous_sticky.as_ref() {
                 let non_prev: Vec<&BackendConfig> = candidates
                     .iter()
                     .copied()
                     .filter(|b| &b.id != prev)
                     .collect();
                 if non_prev.is_empty() {
-                    // Wait for higher tier in fallback_order instead of staying stuck on `prev`.
+                    // Pass A left only previous_sticky: skip — Pass B
+                    // re-admits it at the same tier.
                     continue;
                 }
                 non_prev
@@ -633,46 +653,125 @@ impl FleetRouter {
                 cap(&selected),
             ));
             chosen = Some(selected);
-            break;
+            // fix-escalation-tier-eviction observability: when Pass B kept
+            // previous_sticky at the escalated tier (it was the sole
+            // tier-compatible candidate), surface it in selection_reason so
+            // routing logs show the conversation stayed rather than bounced.
+            if !primary_allow_prev {
+                // Pass A escape.
+            } else if previous_sticky.as_ref() == Some(&selected.id) {
+                sticky_preserved_at_tier = true;
+            }
+            break 'primary;
+        }
         }
 
-        // Relax tier-floor filter first while preserving endpoint compatibility and preferring
-        // backends other than `previous_sticky`, then fall back to endpoint-relaxed or any healthy backend.
-        let chosen = chosen
-            .or_else(|| {
-                for require_non_prev in [true, false] {
-                    for role in escalation.role.fallback_order() {
-                        let candidates: Vec<&BackendConfig> = enabled
-                            .iter()
-                            .copied()
-                            .filter(|backend| {
-                                backend.roles.contains(role)
-                                    && self.is_healthy(&backend.id)
-                                    && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
-                                    && backend_fits_prompt(backend, estimated_tokens)
-                                    && !backend.at_capacity(
-                                        in_flight.get(&backend.id).copied().unwrap_or(0),
-                                    )
-                                    && (!require_non_prev
-                                        || previous_sticky
-                                            .as_ref()
-                                            .is_none_or(|prev| &backend.id != prev))
-                            })
-                            .collect();
-                        if candidates.is_empty() {
-                            continue;
-                        }
-                        if let Some(best) = candidates
-                            .iter()
-                            .copied()
-                            .min_by_key(|b| in_flight.get(&b.id).copied().unwrap_or(0))
-                        {
-                            return Some(best);
-                        }
+        // Relaxed fallback in the plan's priority order (fix-escalation-tier-eviction):
+        // Pass A — tier floor (never below the escalated tier), non-prev preferred;
+        // Pass B — tier floor, prev allowed (prevents the 1-for-1 ping-pong);
+        // Pass C — relaxed tier (tier floor drops), non-prev preferred;
+        // Pass D — endpoint-relaxed / any healthy (existing last resort).
+        // Capacity-blocked and unhealthy-or-unfit stay tracked so the 429
+        // attribution remains correct.
+        let tier_floor = escalation.role.tier_rank();
+        let chosen = chosen.or_else(|| {
+            let allow_prev_passes: [bool; 2] = [false, true];
+            // Pass A/B: tier floor, endpoint-compatible, KV-fitting.
+            for allow_prev in allow_prev_passes {
+                for role in escalation.role.fallback_order() {
+                    if role.tier_rank() < tier_floor {
+                        continue;
+                    }
+                    let candidates: Vec<&BackendConfig> = enabled
+                        .iter()
+                        .copied()
+                        .filter(|backend| {
+                            backend.roles.contains(role)
+                                && self.is_healthy(&backend.id)
+                                && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
+                                && backend_fits_prompt(backend, estimated_tokens)
+                                && !backend.at_capacity(
+                                    in_flight.get(&backend.id).copied().unwrap_or(0),
+                                )
+                                && (allow_prev
+                                    || previous_sticky
+                                        .as_ref()
+                                        .is_none_or(|prev| &backend.id != prev))
+                        })
+                        .collect();
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    if let Some(best) = candidates
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            let cap_a = (req.expected_output_tokens.unwrap_or(
+                                self.config.role_output_cap(&escalation.role),
+                            ) as u64)
+                                .min(a.max_output_tokens.unwrap_or(u64::MAX)) as usize;
+                            let cap_b = (req.expected_output_tokens.unwrap_or(
+                                self.config.role_output_cap(&escalation.role),
+                            ) as u64)
+                                .min(b.max_output_tokens.unwrap_or(u64::MAX)) as usize;
+                            let sa = self.time_score(req, a, estimated_tokens, cap_a);
+                            let sb = self.time_score(req, b, estimated_tokens, cap_b);
+                            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    {
+                        return Some(best);
                     }
                 }
-                None
-            })
+            }
+            // Pass C: relaxed tier floor, non-prev preferred. Used only when
+            // NO backend at the tier floor is healthy/compatible/under
+            // capacity — never preferred over staying at a higher fallback
+            // tier.
+            for allow_prev in allow_prev_passes {
+                for role in escalation.role.fallback_order() {
+                    let candidates: Vec<&BackendConfig> = enabled
+                        .iter()
+                        .copied()
+                        .filter(|backend| {
+                            backend.roles.contains(role)
+                                && self.is_healthy(&backend.id)
+                                && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
+                                && backend_fits_prompt(backend, estimated_tokens)
+                                && !backend.at_capacity(
+                                    in_flight.get(&backend.id).copied().unwrap_or(0),
+                                )
+                                && (allow_prev
+                                    || previous_sticky
+                                        .as_ref()
+                                        .is_none_or(|prev| &backend.id != prev))
+                        })
+                        .collect();
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    if let Some(best) = candidates
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            let cap_a = (req.expected_output_tokens.unwrap_or(
+                                self.config.role_output_cap(&escalation.role),
+                            ) as u64)
+                                .min(a.max_output_tokens.unwrap_or(u64::MAX)) as usize;
+                            let cap_b = (req.expected_output_tokens.unwrap_or(
+                                self.config.role_output_cap(&escalation.role),
+                            ) as u64)
+                                .min(b.max_output_tokens.unwrap_or(u64::MAX)) as usize;
+                            let sa = self.time_score(req, a, estimated_tokens, cap_a);
+                            let sb = self.time_score(req, b, estimated_tokens, cap_b);
+                            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    {
+                        return Some(best);
+                    }
+                }
+            }
+            None
+        })
             .or_else(|| {
                 for role in escalation.role.fallback_order() {
                     let candidates: Vec<&BackendConfig> = enabled
@@ -747,7 +846,12 @@ impl FleetRouter {
             }));
         };
 
-        let reason = if escalation.escalated {
+        let reason = if sticky_preserved_at_tier {
+            format!(
+                "sticky_preserved:{}",
+                escalation.reason
+            )
+        } else if escalation.escalated {
             format!("fleet_role_escalated:{}", escalation.reason)
         } else if busy_spillover {
             format!("fleet_role:{}:busy_spillover", escalation.role.as_str())

@@ -25,6 +25,7 @@ use crate::fleet::FleetRole;
 use crate::typesafe_judge::decision::{
     decide_post_turn, decide_pre_route, PostTurnDecision, SystemOneResponse,
 };
+use crate::typesafe_judge::NOUL_YES_THRESHOLD;
 use crate::typesafe_judge::questions::{
     post_turn_questions, pre_route_questions, questions_sha256, POST_TURN_QUESTIONS_VERSION,
     PRE_ROUTE_QUESTIONS_VERSION,
@@ -204,14 +205,26 @@ fn role_hint_from_record(record: &TypeSafeJudgmentRecord) -> Option<RoleHint> {
 pub fn post_turn_verdict(dec: &PostTurnDecision) -> (&'static str, String) {
     let accomplished = dec.request_accomplished.as_deref().unwrap_or("unknown");
     let outcome = dec.turn_outcome.as_deref().unwrap_or("unknown");
-    let reason = format!("accomplished={accomplished} outcome={outcome}");
+    // verification_passed is a noul probability, not a bool — threshold it
+    // at NOUL_YES_THRESHOLD before calling it a pass (swarm review).
+    let verified = dec
+        .verification_passed
+        .is_some_and(|p| p >= NOUL_YES_THRESHOLD);
+    let mut reason = format!(
+        "accomplished={accomplished} outcome={outcome} verified={verified}"
+    );
     if dec.flag_unverified_completion {
         return ("needs_retry", format!("unverified completion claim; {reason}"));
+    }
+    if dec.turn_outcome.as_deref() == Some("intermediate_tool_hop") {
+        reason.push_str(" (tool hop — not a final verdict)");
+        return ("needs_retry", reason);
     }
     match accomplished {
         // Labels come from the post-turn question criteria
         // (accomplished / partial / not_accomplished), not yes/no.
-        "accomplished" => ("pass", reason),
+        "accomplished" if verified => ("pass", reason),
+        "accomplished" => ("needs_retry", format!("not verified; {reason}")),
         "partial" => ("needs_retry", format!("partial; {reason}")),
         "not_accomplished" => ("fail", reason),
         _ => ("needs_retry", format!("unjudged; {reason}")),
@@ -222,9 +235,12 @@ pub fn post_turn_verdict(dec: &PostTurnDecision) -> (&'static str, String) {
 pub struct OpenJevShadowClient {
     core: Arc<OpenJevShadowCore>,
     queue_tx: Arc<OnceLock<mpsc::UnboundedSender<QueuedShadowEval>>>,
-    /// Role hints per trajectory, written by the shadow worker after each
+    /// Role hints per session, written by the shadow worker after each
     /// pre-route eval, read by the handlers at route time (objective item 5).
-    role_hints: Arc<std::sync::RwLock<HashMap<Uuid, RoleHint>>>,
+    /// Keyed by session — begin_trajectory_for_request mints a fresh
+    /// trajectory per user turn, so a trajectory key would never survive
+    /// turn 1 and single-turn tasks would get zero judge influence.
+    role_hints: Arc<std::sync::RwLock<HashMap<String, RoleHint>>>,
 }
 
 impl OpenJevShadowClient {
@@ -236,12 +252,12 @@ impl OpenJevShadowClient {
         }
     }
 
-    /// Objective item 5: read the cached role hint for a trajectory (None
+    /// Objective item 5: read the cached role hint for a session (None
     /// when the shadow has not judged it yet, it is stale, or the hint is
     /// below the confidence threshold).
-    pub fn role_hint(&self, trajectory_id: Uuid) -> Option<RoleHint> {
+    pub fn role_hint(&self, session_key: &str) -> Option<RoleHint> {
         let guard = self.role_hints.read().ok()?;
-        let hint = guard.get(&trajectory_id)?;
+        let hint = guard.get(session_key)?;
         if hint.created_at.elapsed().as_secs() > role_hint_ttl_secs() {
             return None;
         }
@@ -251,14 +267,14 @@ impl OpenJevShadowClient {
         Some(hint.clone())
     }
 
-    fn record_role_hint(&self, trajectory_id: Uuid, hint: RoleHint) {
+    fn record_role_hint(&self, session_key: String, hint: RoleHint) {
         if let Ok(mut hints) = self.role_hints.write() {
             // Bound the store: drop stale entries when it grows.
             if hints.len() >= 4_096 {
                 let ttl = role_hint_ttl_secs();
                 hints.retain(|_, h| h.created_at.elapsed().as_secs() <= ttl);
             }
-            hints.insert(trajectory_id, hint);
+            hints.insert(session_key, hint);
         }
     }
 
@@ -290,16 +306,16 @@ impl OpenJevShadowClient {
                     if record.provider == OPENJEV_PROVIDER
                         && record.phase == ShadowPhase::PreRoute.as_str()
                         && record.error_message.is_none()
-                        && record.trajectory_id.is_some()
+                        && record.session_id.is_some()
                     {
                         if let Some(hint) = role_hint_from_record(&record) {
-                            if let Some(tid) = record.trajectory_id {
+                            if let Some(sid) = record.session_id.clone() {
                                 if let Ok(mut hints) = role_hints.write() {
                                     if hints.len() >= 4_096 {
                                         let ttl = role_hint_ttl_secs();
                                         hints.retain(|_, h| h.created_at.elapsed().as_secs() <= ttl);
                                     }
-                                    hints.insert(tid, hint);
+                                    hints.insert(sid, hint);
                                 }
                             }
                         }
