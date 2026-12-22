@@ -386,10 +386,6 @@ pub fn evaluate_escalation(
             escalated = true;
             tier_escalation_requested = true;
             reasons.push("typesafe_dissatisfied_with_failing_tools");
-        } else if judge.user_dissatisfied {
-            effort = effort.bump();
-            escalated = true;
-            reasons.push("typesafe_user_dissatisfied");
         }
         if judge.unverified_completion_claim {
             role = if role.tier_rank() < FleetRole::Critic.tier_rank() {
