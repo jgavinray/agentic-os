@@ -2292,3 +2292,111 @@ fn bounded_unblock_multi_turn_lifecycle_trace() {
     // Heavy served exactly one turn; the rest stayed on the lower tier.
     assert_eq!(served.iter().filter(|&&b| b == "glm53").count(), 1);
 }
+
+// ---------- PR #18 review regression tests ----------
+
+#[test]
+fn cooldown_clamps_agent_base_below_heavy() {
+    // Bug 1: base_role = Agent makes tier_cap = Heavy, so the cooldown never
+    // suppressed re-escalation to Heavy. With cooldown active and tier
+    // triggers firing, the role must stay Agent (never Heavy) and carry the
+    // stepdown_cooldown_active marker.
+    let mut signals = TrajectorySignals {
+        stepdown_cooldown_turns: 1,
+        consecutive_validation_failures: 3,
+        not_accomplished_streak: 2,
+        failed_escalation: true,
+        ..Default::default()
+    };
+    signals.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Agent),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    let dec = evaluate_escalation(FleetRole::Agent, ReasoningEffort::Medium, &signals, &[]);
+    assert_eq!(dec.role, FleetRole::Agent, "reason was {}", dec.reason);
+    assert!(
+        dec.reason.contains("stepdown_cooldown_active"),
+        "reason was {}",
+        dec.reason
+    );
+}
+
+#[test]
+fn cooldown_heavy_floor_from_risk_profile_still_promotes() {
+    // Hysteresis yields to an explicit operator demand: a risk profile with
+    // min_role = Heavy floors Heavy even during the cooldown.
+    let profile = RiskProfile {
+        name: "infra_kernel".to_string(),
+        path_patterns: vec!["kernel/**".to_string()],
+        text_patterns: vec![],
+        min_role: Some(FleetRole::Heavy),
+        min_effort: None,
+    };
+    let signals = TrajectorySignals {
+        stepdown_cooldown_turns: 1,
+        consecutive_validation_failures: 3,
+        ..Default::default()
+    };
+    let dec = evaluate_escalation(
+        FleetRole::Agent,
+        ReasoningEffort::Medium,
+        &signals,
+        &[&profile],
+    );
+    assert_eq!(dec.role, FleetRole::Heavy, "reason was {}", dec.reason);
+}
+
+#[test]
+fn non_peer_escalation_promotes_to_heavy_when_peer_unhealthy() {
+    // Bug 4: with the peer switch already tried (peer_switch_tried = true)
+    // and the peer (qwen4-35b) unavailable, the router must promote to
+    // glm53 at Heavy — NOT re-admit glm205 at Agent via an early Pass B.
+    // Backend glm205 advertises Coder AND Agent, so the old inverted pass
+    // nesting re-admitted it at Agent before trying Heavy.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("glm205", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("qwen4-35b", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("glm53", vec![FleetRole::Heavy], Some(1), true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "glm205", 0);
+
+    // Force qwen4-35b unhealthy via its circuit breaker.
+    for _ in 0..3 {
+        router.record_failure("qwen4-35b");
+    }
+
+    let mut signals = peer_switch_signals();
+    signals.peer_switch_tried = true;
+    signals.failed_escalation = true;
+    signals.judge_signals = Some(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Agent),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    let turn = tier_resolve(&router, tid, &signals);
+    assert_eq!(turn.backend.id, "glm53", "reason was {}", turn.selection_reason);
+    assert_eq!(turn.role, FleetRole::Heavy);
+    assert!(!turn.escalation.peer_switch);
+}
+
+#[test]
+fn peer_switch_turn_stays_same_role_when_peer_healthy() {
+    // Bug 4 counterpart: a peer-switch turn still leaves the failing backend
+    // and stays at the same role — the restructure must not have broken it.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("glm205", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("qwen4-35b", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("glm53", vec![FleetRole::Heavy], Some(1), true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "glm205", 0);
+
+    let turn = tier_resolve(&router, tid, &peer_switch_signals());
+    assert_eq!(turn.backend.id, "qwen4-35b", "reason was {}", turn.selection_reason);
+    assert_eq!(turn.role, FleetRole::Coder);
+    assert!(turn.escalation.peer_switch);
+}
