@@ -75,6 +75,16 @@ pub struct TrajectorySignals {
     /// `evaluate_escalation`.
     #[serde(default)]
     pub not_accomplished_streak: u32,
+    /// The most recent post-turn judgment flagged scope creep
+    /// (`flag_scope_creep = true`). A clean subsequent judgment clears it.
+    /// Drives a lightweight tail nudge, never a tier escalation.
+    #[serde(default)]
+    pub scope_creep_flagged: bool,
+    /// Paths the ScopeDriftWatchdog saw the trajectory drift outside of
+    /// since the last clean turn boundary (deduped, capped at 5). Drives
+    /// the same tail nudge.
+    #[serde(default)]
+    pub drifted_paths: Vec<String>,
 }
 
 impl TrajectorySignals {

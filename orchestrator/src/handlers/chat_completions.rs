@@ -550,6 +550,30 @@ pub async fn chat_completions(
             crate::system_context::inject_system_context(&mut req, nudge);
         }
     }
+    // Closed-loop scope-creep correction: feed the post-turn judge's
+    // `flag_scope_creep` and the ScopeDriftWatchdog's `drifted_paths` back
+    // to the model as a one-line tail nudge on the CURRENT tier. This is a
+    // lightweight correction, never a tier escalation.
+    let scope_creep_nudge = if trajectory_signals.scope_creep_flagged
+        || !trajectory_signals.drifted_paths.is_empty()
+    {
+        let paths = trajectory_signals.drifted_paths[..5].join(", ");
+        Some(if trajectory_signals.drifted_paths.is_empty() {
+            "[agentic-os] Scope check: your previous turn was flagged for scope creep. Stay strictly within the asked files/goal, do not modify or delete unrelated files, and revert any off-scope edits before finishing.".to_string()
+        } else {
+            format!("[agentic-os] Scope check: your previous turn drifted outside the requested scope (off-scope paths: {paths}). Stay strictly within the asked files/goal, do not modify or delete unrelated files, and revert any off-scope edits before finishing.")
+        })
+    } else {
+        None
+    };
+    if let Some(nudge) = scope_creep_nudge.as_deref() {
+        if strict_prefix {
+            crate::system_context::append_user_tail_context_openai(&mut req, nudge);
+        } else {
+            crate::system_context::inject_system_context(&mut req, nudge);
+        }
+    }
+    let scope_creep_nudge_injected = scope_creep_nudge.is_some();
     let validation_gate_metadata = validation_gate.metadata;
     let execution_plan = if strict_prefix {
         None
@@ -575,6 +599,13 @@ pub async fn chat_completions(
     let baseline_metadata = Some(serde_json::json!({
         "baseline_arm": baseline_arm.as_str(),
     }));
+    let scope_creep_metadata = if scope_creep_nudge_injected {
+        Some(serde_json::json!({
+            "scope_creep_nudge_injected": true,
+        }))
+    } else {
+        None
+    };
     let request_metadata = merge_request_metadata([
         fleet_metadata,
         sampling_metadata,
@@ -585,6 +616,7 @@ pub async fn chat_completions(
         classification_routing_metadata,
         prompt_intervention_metadata,
         baseline_metadata,
+        scope_creep_metadata,
     ]);
     let (trajectory, request_event_id) =
         begin_and_persist_request_with_tool_flag(

@@ -216,6 +216,7 @@ pub async fn recent_trajectory_signals(
                        'stream_loop_detected',
                        'assistant_message',
                        'typesafe_post_turn_judgment',
+                       'scope_drift_detected',
                        'user_message'
                    )
                  ORDER BY created_at DESC, id DESC
@@ -238,6 +239,7 @@ pub async fn recent_trajectory_signals(
                        'stream_loop_detected',
                        'assistant_message',
                        'typesafe_post_turn_judgment',
+                       'scope_drift_detected',
                        'user_message'
                    )
                  ORDER BY created_at DESC, id DESC
@@ -442,6 +444,10 @@ pub(crate) fn parse_trajectory_signals(
     let mut last_failure_signature: Option<String> = None;
     let mut not_accomplished_streak: u32 = 0;
     let mut accomplished_streak_open = true;
+    let mut scope_creep_open = true;
+    let mut scope_creep_flagged = false;
+    let mut drifted_paths: Vec<String> = Vec::new();
+    let mut drift_collection_open = true;
 
     for (event_type, metadata) in events {
         if event_type == "tool_authorization_decision" {
@@ -474,7 +480,56 @@ pub(crate) fn parse_trajectory_signals(
             continue;
         }
 
+        if event_type == "scope_drift_detected" {
+            // Collect drift paths newer than the previous turn boundary:
+            // the collection closes at the first user_message (the previous
+            // turn's request), so paths from finished turns do not leak
+            // into the current nudge. A clean turn also closes it.
+            if drift_collection_open && drifted_paths.len() < 5 {
+                let paths = metadata
+                    .get("drifted_paths")
+                    .or_else(|| metadata.pointer("/payload/drifted_paths"))
+                    .and_then(serde_json::Value::as_array);
+                if let Some(paths) = paths {
+                    for p in paths {
+                        if let Some(s) = p.as_str() {
+                            if !s.is_empty()
+                                && !drifted_paths.iter().any(|d| d == s)
+                                && drifted_paths.len() < 5
+                            {
+                                drifted_paths.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if event_type == "user_message" {
+            // Turn boundary (events arrive newest-first): everything older
+            // belongs to the previous turn or earlier — stop collecting.
+            drift_collection_open = false;
+        }
+
         if event_type == "typesafe_post_turn_judgment" {
+            if scope_creep_open {
+                let flagged = metadata
+                    .get("flag_scope_creep")
+                    .or_else(|| metadata.pointer("/payload/flag_scope_creep"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if flagged {
+                    scope_creep_flagged = true;
+                    if last_failure_signature.is_none() {
+                        last_failure_signature =
+                            Some("typesafe_scope_creep".to_string());
+                    }
+                }
+                // Most recent judgment decides: true sets the flag, false
+                // stops looking so a clean turn clears it.
+                scope_creep_open = false;
+            }
             if failed_escalation_open {
                 let was_escalated = metadata
                     .get("escalated")
@@ -540,6 +595,9 @@ pub(crate) fn parse_trajectory_signals(
             if !is_anomaly {
                 loop_streak_open = false;
                 unverified_claim_open = false;
+                // A healthy assistant turn closes the current window: drift
+                // events older than it belong to a resolved turn.
+                drift_collection_open = false;
             }
             continue;
         }
@@ -592,6 +650,8 @@ pub(crate) fn parse_trajectory_signals(
         failed_escalation: signals_failed_escalation,
         last_failure_signature,
         not_accomplished_streak,
+        scope_creep_flagged,
+        drifted_paths,
         // Bounded-unblock state (rules 1-3) lives in the routing metadata of
         // the request event one turn back; parse_routing_state() fills it.
         ..parse_routing_state(events)
@@ -1045,5 +1105,110 @@ mod pr18_regression_tests {
         ];
         let state = parse_routing_state(&events);
         assert!(state.peer_switch_tried);
+    }
+}
+
+#[cfg(test)]
+mod scope_creep_signal_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn newest_scope_creep_judgment_sets_flag() {
+        // Test 1: the newest judgment with flag_scope_creep = true sets
+        // scope_creep_flagged.
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"flag_scope_creep": true}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert!(signals.scope_creep_flagged);
+    }
+
+    #[test]
+    fn clean_judgment_clears_scope_creep_flag() {
+        // Test 2: the newest judgment with flag_scope_creep = false clears
+        // the flag even when an older judgment flagged it.
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"flag_scope_creep": false}),
+            ),
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({"flag_scope_creep": true}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert!(!signals.scope_creep_flagged);
+    }
+
+    #[test]
+    fn scope_drift_populates_and_dedupes_capped_paths() {
+        // Test 3a: scope_drift_detected events populate drifted_paths,
+        // deduped, capped at 5.
+        let events = vec![
+            (
+                "scope_drift_detected".to_string(),
+                json!({"drifted_paths": ["a.rs", "b.rs", "a.rs"]}),
+            ),
+            (
+                "scope_drift_detected".to_string(),
+                json!({"drifted_paths": ["c.rs", "d.rs", "e.rs", "f.rs"]}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(
+            signals.drifted_paths,
+            vec![
+                "a.rs".to_string(),
+                "b.rs".to_string(),
+                "c.rs".to_string(),
+                "d.rs".to_string(),
+                "e.rs".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn scope_drift_clears_after_subsequent_clean_turn() {
+        // Test 3b: a healthy assistant turn after the drift closes the
+        // collection window — older drift events do not re-populate.
+        let events = vec![
+            (
+                "assistant_message".to_string(),
+                json!({"model_name": "m"}),
+            ),
+            (
+                "scope_drift_detected".to_string(),
+                json!({"drifted_paths": ["a.rs"]}),
+            ),
+            (
+                "user_message".to_string(),
+                json!({"fleet_routing": {}}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert!(signals.drifted_paths.is_empty());
+    }
+
+    #[test]
+    fn scope_drift_before_turn_boundary_still_counts() {
+        // Positive control for the boundary: drift events newer than any
+        // user_message/assistant turn populate the paths.
+        let events = vec![
+            (
+                "scope_drift_detected".to_string(),
+                json!({"drifted_paths": ["x.rs"]}),
+            ),
+            (
+                "user_message".to_string(),
+                json!({"fleet_routing": {}}),
+            ),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.drifted_paths, vec!["x.rs".to_string()]);
     }
 }
