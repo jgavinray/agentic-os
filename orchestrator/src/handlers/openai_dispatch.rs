@@ -72,12 +72,11 @@ pub(crate) async fn handle_openai_non_streaming(
             .await;
             record_success_usage(state, &usage, &requested_model, &namespace, &repo);
 
-            let assistant_content: String = val["choices"][0]["message"]["content"]
+            let assistant_content: &str = val["choices"][0]["message"]["content"]
                 .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(500)
-                .collect();
+                .unwrap_or("");
+            // No .take(500): build_post_turn_state caps text itself; the
+            // judge needs the full response (swarm review).
             // Tool results live in the incoming request's messages (role=tool),
             // never in the upstream response, which only carries tool_calls.
             // Scan only the newest turn to avoid re-inserting prior tool_results
@@ -99,6 +98,7 @@ pub(crate) async fn handle_openai_non_streaming(
                     trajectory,
                     request_event_id,
                     tool_results,
+                    Some(&req),
                 )
                 .await;
             } else {
@@ -112,6 +112,7 @@ pub(crate) async fn handle_openai_non_streaming(
                     correlation_id,
                     request_metadata.clone(),
                     tool_results,
+                    Some(&req),
                 )
                 .await;
             }

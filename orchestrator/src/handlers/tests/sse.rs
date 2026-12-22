@@ -88,10 +88,13 @@ fn anthropic_response_returns_empty_when_no_content() {
 }
 
 #[test]
-fn anthropic_response_truncates_at_500_chars() {
+fn anthropic_response_keeps_full_text_for_judge() {
+    // No truncation here: build_post_turn_state caps text itself, and the
+    // judge needs the full response (swarm review — truncated content made
+    // reasoning-model judgments see an empty response).
     let long = "x".repeat(600);
     let resp = json!({"content": [{"type": "text", "text": long}]});
-    assert_eq!(extract_assistant_from_anthropic_response(&resp).len(), 500);
+    assert_eq!(extract_assistant_from_anthropic_response(&resp).len(), 600);
 }
 
 #[test]

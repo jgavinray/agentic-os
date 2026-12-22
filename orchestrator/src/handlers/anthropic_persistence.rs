@@ -24,6 +24,7 @@ pub(crate) async fn persist_anthropic_trajectory_response(
     trajectory: TrajectoryContext,
     request_event_id: Option<Uuid>,
     tool_results: Vec<crate::execution_feedback::CapturedToolResult>,
+    parsed_request_body: Option<&Value>,
 ) {
     let (input_tokens, output_tokens) = crate::trajectory::optional_token_counts_from_value(val);
     let metadata = crate::trajectory::model_response_metadata(
@@ -61,6 +62,7 @@ pub(crate) async fn persist_anthropic_trajectory_response(
         val,
         true,
         request_metadata.as_ref(),
+        parsed_request_body,
     );
     capture_tool_results_background(
         state.as_ref().clone(),
@@ -83,6 +85,7 @@ pub(crate) async fn persist_anthropic_exchange(
     val: &Value,
     correlation_id: Option<Uuid>,
     tool_results: Vec<crate::execution_feedback::CapturedToolResult>,
+    parsed_request_body: Option<&Value>,
 ) {
     match crate::db::find_or_create_session(&state.pool, repo, task, "agent").await {
         Ok(session_id) => {
@@ -112,6 +115,7 @@ pub(crate) async fn persist_anthropic_exchange(
                 val,
                 true,
                 None,
+                parsed_request_body,
             );
             if let Some(correlation_id) = correlation_id {
                 capture_tool_results_background(

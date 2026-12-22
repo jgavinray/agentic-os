@@ -3,6 +3,9 @@ use serde_json::Value;
 use crate::state::TokenUsage;
 
 pub(crate) fn extract_assistant_from_anthropic_response(resp: &Value) -> String {
+    // No .take(500): build_post_turn_state caps text itself, and reasoning
+    // models often leave only a short tail in content — truncating here
+    // starved the judge of the response (swarm review).
     resp.get("content")
         .and_then(|v| v.as_array())
         .map(|blocks| {
@@ -18,9 +21,6 @@ pub(crate) fn extract_assistant_from_anthropic_response(resp: &Value) -> String 
                 .collect::<String>()
         })
         .unwrap_or_default()
-        .chars()
-        .take(500)
-        .collect()
 }
 
 pub(crate) fn extract_token_usage_from_anthropic_sse(raw: &str) -> TokenUsage {
