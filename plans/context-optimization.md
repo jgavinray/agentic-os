@@ -1,5 +1,7 @@
 # Plan: Context Optimization for agentic-os Orchestrator
 
+> **Status:** Historical / Shipped (Phases 1–3 implemented; Qdrant and summarizer are now optional outside the lean `compose.yaml` stack). See [plans/README.md](README.md) for current roadmap.
+
 ## Problem Statement
 
 The orchestrator rebuilds the entire context pack from scratch on **every request**, even when nothing has changed. This creates three measurable problems:

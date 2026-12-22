@@ -1,5 +1,7 @@
 # Next Phases: Layered Memory Policy, Evidence Promotion, Metrics
 
+> **Status:** Historical / Mostly Shipped (Phases 4–5 and core metrics implemented; kept for reference). See [plans/README.md](README.md) for current lean-stack roadmap.
+
 ## Context
 
 The context optimization phase added caching, time-decayed retrieval, and basic summary levels. The next phase should make those levels semantically correct.

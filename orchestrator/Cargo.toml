@@ -2,6 +2,7 @@
 name = "orchestrator"
 version = "0.1.0"
 edition = "2021"
+description = "Lean, local-first Rust control plane for managing autonomous LLM coding swarms: judge-guided fleet routing, bounded escalation, and closed-loop honesty guardrails"
 
 [features]
 default = []
