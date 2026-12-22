@@ -420,11 +420,33 @@ pub fn evaluate_escalation(
     let tier_cap = floor_role.escalate();
     let degenerate_jump = signals.degenerate_loops >= 2;
     let cooldown_active = signals.stepdown_cooldown_turns > 0;
+    // Rule 3a hysteresis: while the step-down cooldown is active, Heavy is
+    // suppressed entirely (except degenerate loops) — even when the +1 cap
+    // baseline is itself Heavy (base_role = Agent -> tier_cap = Heavy).
+    // Cooldown clamp: max Agent, unless a risk profile's min_role
+    // explicitly floors Heavy (operator demand beats hysteresis).
+    let heavy_floor = matched_profiles
+        .iter()
+        .filter_map(|p| p.min_role)
+        .any(|r| r == FleetRole::Heavy);
+    let cooldown_cap = if heavy_floor {
+        FleetRole::Heavy
+    } else {
+        FleetRole::Agent
+    };
     let mut tier_capped = false;
-    if cooldown_active && role.tier_rank() > tier_cap.tier_rank() && !degenerate_jump {
-        role = tier_cap;
-        tier_capped = true;
-        reasons.push("stepdown_cooldown_active");
+    if cooldown_active && !degenerate_jump {
+        if role.tier_rank() > tier_cap.tier_rank() {
+            role = tier_cap;
+            tier_capped = true;
+        }
+        if role.tier_rank() > cooldown_cap.tier_rank() {
+            role = cooldown_cap;
+            tier_capped = true;
+        }
+        if tier_capped || tier_escalation_requested {
+            reasons.push("stepdown_cooldown_active");
+        }
     } else if !degenerate_jump && role.tier_rank() > tier_cap.tier_rank() {
         role = tier_cap;
         tier_capped = true;
@@ -434,11 +456,6 @@ pub fn evaluate_escalation(
         // A capped turn still counts as escalated (effort may have moved);
         // the reason string carries the cap marker.
         escalated = true;
-    } else if cooldown_active && tier_escalation_requested {
-        // A tier trigger fired during the cooldown but landed at or below
-        // the cap (e.g. Coder -> Agent): still mark the cooldown so the
-        // routing log shows re-escalation to Heavy is suppressed.
-        reasons.push("stepdown_cooldown_active");
     }
 
     reasons.dedup();

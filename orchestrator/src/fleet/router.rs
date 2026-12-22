@@ -615,8 +615,15 @@ impl FleetRouter {
         } else {
             &[true]
         };
-        'primary: for _primary_allow_prev in allow_prev_passes {
-        for role in escalation.role.fallback_order() {
+        // Pass structure (external review): the allow_prev passes must be
+        // OUTSIDE the role fallback chain — Pass B re-admitting
+        // previous_sticky at a role it shares (e.g. a Coder/Agent backend)
+        // before higher tiers are tried would defeat escalation to Heavy.
+        // A peer-switch turn is the exception: it must leave the failing
+        // backend but stay at the SAME role, so its passes run per-role
+        // inside the chain.
+        if escalation.peer_switch {
+        'peer_chain: for role in escalation.role.fallback_order() {
             if escalation.break_sticky_affinity
                 && escalation.escalated
                 && role.tier_rank() < escalation.role.tier_rank()
@@ -624,13 +631,10 @@ impl FleetRouter {
                 // During upward escalation, try equal/higher tiers before falling back to lower tiers.
                 continue;
             }
-            // Bounded-unblock rule 2: a peer-switch turn must leave the
-            // failing backend — within the escalated tier, prefer a
-            // candidate other than previous_sticky even in Pass B.
-            let peer_passes: &[bool] = if escalation.peer_switch && previous_sticky.is_some() {
+            let peer_passes: &[bool] = if previous_sticky.is_some() {
                 &[false, true]
             } else {
-                allow_prev_passes
+                &[true]
             };
             'peer: for &peer_allow_prev in peer_passes {
             let candidates: Vec<&BackendConfig> = enabled
@@ -735,6 +739,101 @@ impl FleetRouter {
             if !peer_allow_prev {
                 // Pass A escape.
             } else if previous_sticky.as_ref() == Some(&selected.id) {
+                sticky_preserved_at_tier = true;
+            }
+            break 'peer_chain;
+        }
+        }
+        } else {
+        // Normal escalation: passes hoisted OUTSIDE the role chain, so all
+        // tiers are tried with prev-exclusion (Pass A) before any tier
+        // re-admits previous_sticky (Pass B).
+        'primary: for &peer_allow_prev in allow_prev_passes {
+        for role in escalation.role.fallback_order() {
+            if escalation.break_sticky_affinity
+                && escalation.escalated
+                && role.tier_rank() < escalation.role.tier_rank()
+            {
+                continue;
+            }
+            let candidates: Vec<&BackendConfig> = enabled
+                .iter()
+                .copied()
+                .filter(|backend| {
+                    if !backend.roles.contains(role) {
+                        return false;
+                    }
+                    if self.is_healthy(&backend.id)
+                        && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
+                        && backend_fits_prompt(backend, estimated_tokens)
+                        && (peer_allow_prev
+                            || previous_sticky
+                                .as_ref()
+                                .is_none_or(|prev| &backend.id != prev))
+                    {
+                        if backend.at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0)) {
+                            if !capacity_blocked.contains(&backend.id) {
+                                capacity_blocked.push(backend.id.clone());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    } else if !unhealthy_or_unfit.contains(&backend.id) {
+                        unhealthy_or_unfit.push(backend.id.clone());
+                        false
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let pool: Vec<&BackendConfig> = if peer_allow_prev {
+                candidates
+            } else if let Some(prev) = previous_sticky.as_ref() {
+                let non_prev: Vec<&BackendConfig> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|b| &b.id != prev)
+                    .collect();
+                if non_prev.is_empty() {
+                    // Pass A left only previous_sticky: skip — Pass B
+                    // re-admits it, but only after higher tiers had their
+                    // Pass A shot.
+                    continue;
+                }
+                non_prev
+            } else {
+                candidates
+            };
+
+            let primary_id = &pool[0].id;
+            let cap = |b: &BackendConfig| {
+                (req.expected_output_tokens
+                    .unwrap_or(self.config.role_output_cap(&escalation.role)) as u64)
+                    .min(b.max_output_tokens.unwrap_or(u64::MAX)) as usize
+            };
+            let selected = *pool
+                .iter()
+                .min_by(|a, b| {
+                    let score_a = self.time_score(req, a, estimated_tokens, cap(a));
+                    let score_b = self.time_score(req, b, estimated_tokens, cap(b));
+                    score_a
+                        .partial_cmp(&score_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .expect("non-empty candidate pool");
+            busy_spillover = &selected.id != primary_id;
+            selected_score_seconds = Some(self.time_score(
+                req,
+                &selected,
+                estimated_tokens,
+                cap(&selected),
+            ));
+            chosen = Some(selected);
+            if peer_allow_prev && previous_sticky.as_ref() == Some(&selected.id) {
                 sticky_preserved_at_tier = true;
             }
             break 'primary;

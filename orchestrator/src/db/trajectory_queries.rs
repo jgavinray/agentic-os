@@ -361,6 +361,20 @@ pub(crate) fn parse_routing_state(
         if reason.contains("same_tier_peer_switch") {
             state.peer_switch_tried = true;
         }
+        // Rule 2 reset: the peer switch is an attempt for ONE failure
+        // streak, not a trajectory-wide flag. A clean/progressed previous
+        // turn resolved the streak, and a step-down from Heavy starts a
+        // fresh cycle — both make the trajectory eligible for same-tier
+        // peer switching on the next stall. (The step-down marker comes
+        // from the previous turn's own routing reason; the progressed
+        // judgment comes from the outcome above.)
+        let prev_progressed = matches!(
+            turn_outcome.as_deref(),
+            Some("progressed") | Some("completed_task") | Some("answered_question")
+        ) && request_accomplished.as_deref() != Some("not_accomplished");
+        if prev_progressed || reason.contains("heavy_step_down") {
+            state.peer_switch_tried = false;
+        }
         // Lower-tier detection: Coder/Agent roles are the lower tiers that
         // get the peer-switch attempt before Heavy promotion.
         state.lower_tier_backend = matches!(role, "coder" | "agent");
@@ -381,7 +395,7 @@ pub(crate) fn parse_routing_state(
             let failed = accomplished == Some("not_accomplished");
             let progressed = matches!(
                 outcome,
-                Some("progressed") | Some("completed")
+                Some("progressed") | Some("completed_task") | Some("answered_question")
             );
             let terminal = stalled || progressed;
             if stalled {
@@ -902,5 +916,134 @@ mod heavy_streak_tests {
         );
         let state = parse_routing_state(&events);
         assert_eq!(state.consecutive_stalled_heavy_turns, 2);
+    }
+}
+
+#[cfg(test)]
+mod pr18_regression_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn completed_task_enum_counts_as_clean_heavy_turn() {
+        // Bug 2: the judge emits "completed_task"/"answered_question", never
+        // "completed" — those terminal outcomes must advance the clean
+        // streak (dwell step-down eligibility).
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "turn_outcome": "completed_task",
+                    "request_accomplished": "accomplished",
+                }),
+            ),
+            (
+                "user_message".to_string(),
+                json!({
+                    "fleet_routing": {
+                        "role": "heavy",
+                        "backend_id": "glm53",
+                        "escalation_reason": "",
+                        "signals": {
+                            "consecutive_clean_heavy_turns": 0,
+                            "consecutive_stalled_heavy_turns": 1,
+                        },
+                    }
+                }),
+            ),
+        ];
+        let state = parse_routing_state(&events);
+        assert_eq!(state.consecutive_clean_heavy_turns, 1);
+        assert_eq!(state.consecutive_stalled_heavy_turns, 0);
+    }
+
+    #[test]
+    fn clean_turn_resets_peer_switch_tried() {
+        // Bug 3: a clean/progressed turn resolves the failure streak, so
+        // the trajectory must be eligible for same-tier peer switching on
+        // the next stall — peer_switch_tried resets to false.
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "turn_outcome": "progressed",
+                    "request_accomplished": "accomplished",
+                }),
+            ),
+            (
+                "user_message".to_string(),
+                json!({
+                    "fleet_routing": {
+                        "role": "agent",
+                        "backend_id": "qwen4-35b",
+                        "escalation_reason": "same_tier_peer_switch",
+                        "signals": {
+                            "peer_switch_tried": true,
+                        },
+                    }
+                }),
+            ),
+        ];
+        let state = parse_routing_state(&events);
+        assert!(!state.peer_switch_tried);
+    }
+
+    #[test]
+    fn heavy_step_down_resets_peer_switch_tried() {
+        // Bug 3 counterpart: stepping down from Heavy starts a fresh cycle.
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "turn_outcome": "progressed",
+                    "request_accomplished": "accomplished",
+                }),
+            ),
+            (
+                "user_message".to_string(),
+                json!({
+                    "fleet_routing": {
+                        "role": "coder",
+                        "backend_id": "glm205",
+                        "escalation_reason": "heavy_step_down:cooldown=2",
+                        "signals": {
+                            "peer_switch_tried": true,
+                        },
+                    }
+                }),
+            ),
+        ];
+        let state = parse_routing_state(&events);
+        assert!(!state.peer_switch_tried);
+    }
+
+    #[test]
+    fn failed_streak_keeps_peer_switch_tried() {
+        // No false reset: a stalled turn must NOT re-enable the peer switch
+        // for the same streak.
+        let events = vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "turn_outcome": "stalled",
+                    "request_accomplished": "unjudged",
+                }),
+            ),
+            (
+                "user_message".to_string(),
+                json!({
+                    "fleet_routing": {
+                        "role": "agent",
+                        "backend_id": "qwen4-35b",
+                        "escalation_reason": "same_tier_peer_switch",
+                        "signals": {
+                            "peer_switch_tried": true,
+                        },
+                    }
+                }),
+            ),
+        ];
+        let state = parse_routing_state(&events);
+        assert!(state.peer_switch_tried);
     }
 }
