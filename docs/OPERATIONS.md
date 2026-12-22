@@ -8,15 +8,15 @@ Postgres, Qdrant, LiteLLM, and the local llama.cpp summarizer can run as ordinar
 
 ## Lean Deployment & Physical Storage
 
-`compose.lean.yaml` runs only **Postgres (`agent-postgres`)** and the **Orchestrator (`agentic-os-orchestrator`)** with `network_mode: host` so the orchestrator can reach LAN and Tailscale-hosted model backends directly via `fleet.json` without Qdrant, LiteLLM, ONNX embeddings, or the llama.cpp summarizer sidecar.
+`compose.yaml` is the lean direct-fleet stack: it runs only **Postgres (`agent-postgres`)** and the **Orchestrator (`agentic-os-orchestrator`)** with `network_mode: host` so the orchestrator can reach LAN and Tailscale-hosted model backends directly via `fleet.json` without Qdrant, LiteLLM, ONNX embeddings, or the llama.cpp summarizer sidecar.
 
 ```bash
-docker compose -f compose.lean.yaml up -d --build
+docker compose up -d --build
 ```
 
 All durable state is stored on the host filesystem via a read-write bind mount:
 
-- **Host path:** `./data/postgres` → container path `/var/lib/postgresql/data` (declared in both `compose.lean.yaml` and `compose.yaml`). On `hyper01`, this lives at `~/dev/agentic-os/data/postgres` on the physical NVMe root volume and survives image rebuilds, container recreation, and `docker compose down`.
+- **Host path:** `./data/postgres` → container path `/var/lib/postgresql/data` (declared in `compose.yaml`). On `hyper01`, this lives on the physical disk volume and survives image rebuilds, container recreation, and `docker compose down`.
 - **Two databases live inside `./data/postgres`:**
   - `agentstack`: operational memory and telemetry (`agent_events`, `litellm_call_ledger`, `agent_request_classifications`, `agent_feature_records`, `agent_orchestration_policies`, `vllm_cache_observations`, `token_usage`, `agent_sessions`).
   - `agentstack_capture`: lossless raw wire/judgment capture (`raw_http_exchanges`, `prompt_interventions`, `tool_mediation_decisions`, `trajectory_edit_targets`, `typesafe_judgments`).
@@ -27,7 +27,7 @@ All durable state is stored on the host filesystem via a read-write bind mount:
 When `TYPESAFE_API_KEY` is configured, the orchestrator optionally calls TypeSafe Jev (`POST https://api.typesafe.ai/v1/systemone`, default model `jev-latest`) while keeping all final routing and escalation truth-table decisions in deterministic Rust code (`orchestrator/src/typesafe_judge/`):
 
 - **Pre-route gate (low-latency):** Runs only on new real user turns, turns with existing error/loop warnings, or every 6th assistant tool hop (`TYPESAFE_PRE_ROUTE_ENABLED=true`). Evaluates atomic `task_kind`, `high_risk_domain`, `user_dissatisfied_or_correcting`, `recent_tools_failing_or_unreliable`, and `assistant_stalled` questions over a redacted sliding window. API timeouts/errors fail open to the deterministic fleet router (`TYPESAFE_PRE_ROUTE_SHADOW_ONLY=true` logs judgments without influencing routing).
-- **Async post-turn flywheel labeler:** Runs out-of-band after stream completion (`TYPESAFE_POST_TURN_ENABLED=true`, zero added request latency) using `post_turn_v2` to label `turn_outcome`, `verification_passed`, and `unverified_completion_claim`, plus shadow/telemetry `scope_creep` and `request_accomplished` signals (no prompt rewriting or routing change). Unverified completion claims persist a `typesafe_post_turn_judgment` event so the next turn automatically escalates to a critic or heavier backend.
+- **Async post-turn flywheel & closed-loop labeler:** Runs out-of-band after streaming or non-streaming completion (`TYPESAFE_POST_TURN_ENABLED=true`, zero added request latency) using `post_turn_v2` to label `turn_outcome`, `verification_passed`, `unverified_completion_claim`, `scope_creep`, and `request_accomplished`. Unverified completion claims feed escalation/critic routing; `flag_scope_creep` (alongside `ScopeDriftWatchdog`'s `drifted_paths`) feeds a 1-line strict-prefix-safe tail nudge on the current tier without escalating; `turn_outcome` + `request_accomplished` drive bounded-unblock Heavy dwell/cooldown/Critic-cap streaks.
 - **Full audit capture:** Every call (including errors and redacted `state` + `questions` + raw calibrated probabilities) is persisted in `agentstack_capture.typesafe_judgments` for performance metrics and accuracy auditing. Leaving `TYPESAFE_API_KEY` unset/empty disables all external calls completely.
 
 ## Stream Loop Guard & Anti-Loop Defaults
@@ -102,7 +102,7 @@ rows later when building classifiers or debugging Claude Code compatibility.
 When `TYPESAFE_API_KEY` is set, TypeSafe Jev (`jev-1.14.0`, `provider='typesafe'`)
 drives primary `pre_route` routing/escalation and `post_turn` flywheel labeling.
 When `OPENJEV_SHADOW_URL` is also set (default `http://127.0.0.1:3000` in
-`compose.lean.yaml`), every `pre_route` and `post_turn` call enqueues a
+`compose.yaml`), every `pre_route` and `post_turn` call enqueues a
 non-blocking FIFO shadow evaluation to a local openjev-server (Jev-compatible
 `POST /v1/systemone`) over the exact same redacted `state`, logging
 `provider='openjev'` alongside Jev without adding latency to foreground
@@ -160,7 +160,7 @@ could be dark for days without any alert (observed 2026-12-05..17).
 
 ### History Compaction
 
-When `HISTORY_COMPACTION_ENABLED=true` (default in `compose.lean.yaml`), old
+When `HISTORY_COMPACTION_ENABLED=true` (default in `compose.yaml`), old
 tool results in message histories are clamped head+tail before forwarding:
 the most recent `HISTORY_KEEP_RECENT_TURNS` (default `3`) assistant turns stay
 intact, and tool results larger than `HISTORY_CLAMP_BYTES` (default `1500`)
@@ -318,22 +318,18 @@ New events do not require this CLI. The live orchestrator annotates new event me
 
 Run `scripts/backup.sh` against a live stack. It writes a timestamped tarball to `./backups` unless `BACKUP_DIR` is set. The tarball contains Postgres SQL dumps for `agentstack` and (whenever present) `agentstack_capture`, plus a Qdrant collection snapshot when Qdrant is reachable.
 
-In lean deployments (`compose.lean.yaml`, where Qdrant is not running), pass `COMPOSE="docker compose -f compose.lean.yaml"` and let `INCLUDE_QDRANT=auto` (default) skip the Qdrant snapshot automatically:
+In the default lean deployment (`compose.yaml`, where Qdrant is not running), `INCLUDE_QDRANT=auto` (default) skips the Qdrant snapshot automatically:
 
 ```bash
-COMPOSE="docker compose -f compose.lean.yaml" ./scripts/backup.sh
+./scripts/backup.sh
 ```
 
-Restore with `scripts/restore.sh ./backups/<file>.tar.gz` against a running or freshly started stack (using the same `COMPOSE` override for lean stacks). The restore script verifies the archive structure, recreates the Postgres `public` schemas, restores `agentstack` and (when present in the archive) `agentstack_capture`, uploads the Qdrant snapshot if present, and verifies the restored tables.
+Restore with `scripts/restore.sh ./backups/<file>.tar.gz` against a running or freshly started stack. The restore script verifies the archive structure, recreates the Postgres `public` schemas, restores `agentstack` and (when present in the archive) `agentstack_capture`, uploads the Qdrant snapshot if present, and verifies the restored tables.
 
-Recommended cron entries:
+Recommended cron entry:
 
 ```cron
-# Full Compose stack
 17 * * * * cd /path/to/agentic-os && BACKUP_DIR=/path/to/agentic-os/backups ./scripts/backup.sh >> ./backups/backup.log 2>&1
-
-# Lean Compose stack (e.g. hyper01)
-17 * * * * cd /path/to/agentic-os && COMPOSE="docker compose -f compose.lean.yaml" BACKUP_DIR=/path/to/agentic-os/backups ./scripts/backup.sh >> ./backups/backup.log 2>&1
 ```
 
 Round-trip procedure:
@@ -347,19 +343,7 @@ Round-trip procedure:
 
 ## Tracing
 
-JSON logs are always emitted to stdout. When built with the `tracing-otlp` feature and `OTEL_EXPORTER_OTLP_ENDPOINT` is set, traces are exported over OTLP. Use the local Jaeger override with:
-
-```bash
-docker compose -f compose.yaml -f compose.tracing.yaml up -d
-```
-
-Then set:
-
-```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
-```
-
-Jaeger UI is available on `http://localhost:16686`.
+JSON logs are always emitted to stdout. When built with the `tracing-otlp` feature and `OTEL_EXPORTER_OTLP_ENDPOINT` is set (for example pointing at an external Jaeger/OTel collector such as `http://127.0.0.1:4317`), traces are exported over OTLP.
 
 ## Environment Variables
 
@@ -382,7 +366,7 @@ Optional:
 | `FLEET_CONFIG_JSON` | unset | Inline JSON string alternative to `FLEET_CONFIG_PATH`. |
 | `PREFIX_MODE` | `strict` (when fleet is configured) | `strict` preserves KV prefix cache; `legacy` enables prompt/tool rewriting. |
 | `STARTUP_BACKFILL_BLOCKING` | `false` | Runs startup backfills before binding `:8088` when `true`; background by default. |
-| `LITELLM_REQUEST_TIMEOUT_SECS` | `300` (`900` in `compose.lean.yaml`) | Upstream HTTP request timeout in seconds (non-streaming requests). |
+| `LITELLM_REQUEST_TIMEOUT_SECS` | `300` (`900` in `compose.yaml`) | Upstream HTTP request timeout in seconds (non-streaming requests). |
 | `STREAM_HEARTBEAT_INTERVAL_MS` | `2000` | SSE heartbeat interval during long prefills / slow thinking gaps. |
 | `STREAM_STATUS_IN_REASONING` | `true` (when fleet is configured) | Emits `[agentic-os]` routing & prefill ticks into `reasoning_content` / Anthropic `thinking`. |
 | `TYPESAFE_API_KEY` | unset | Enables optional TypeSafe Jev (`POST /v1/systemone`) escalation & flywheel judgments when set. |
@@ -393,11 +377,11 @@ Optional:
 | `TYPESAFE_POST_TURN_ENABLED` | `true` | Enables async post-turn flywheel labeling and unverified-claim detection. |
 | `TYPESAFE_PRE_ROUTE_SHADOW_ONLY` | `false` | Logs pre-route Jev judgments to `typesafe_judgments` without altering routing decisions. |
 | `TYPESAFE_REPO_ALLOWLIST` | unset | Optional comma-separated repo filter for TypeSafe calls (empty allows all repos). |
-| `OPENJEV_SHADOW_URL` | unset (`http://127.0.0.1:3000` in `compose.lean.yaml`) | Base URL for async non-blocking OpenJev (`/v1/systemone`) shadow judgments alongside TypeSafe Jev. |
+| `OPENJEV_SHADOW_URL` | unset (`http://127.0.0.1:3000` in `compose.yaml`) | Base URL for async non-blocking OpenJev (`/v1/systemone`) shadow judgments alongside TypeSafe Jev. |
 | `OPENJEV_SHADOW_TIMEOUT_MS` | `30000` | Per-call active execution timeout in ms for background OpenJev shadow calls (minimum `500`, excludes FIFO queue wait). |
 | `OPENJEV_SHADOW_MODEL` | `openjev` | Model name reported in OpenJev shadow capture rows. |
 | `OPENJEV_SHADOW_TOKEN` | unset | Optional bearer token for the openjev-server endpoint. |
-| `HISTORY_COMPACTION_ENABLED` | `false` (`true` in `compose.lean.yaml`) | Enables head+tail clamping of old tool results in message histories before forwarding. |
+| `HISTORY_COMPACTION_ENABLED` | `false` (`true` in `compose.yaml`) | Enables head+tail clamping of old tool results in message histories before forwarding. |
 | `HISTORY_KEEP_RECENT_TURNS` | `3` | Assistant turns kept intact at the tail of the history. |
 | `HISTORY_CLAMP_BYTES` | `1500` | Tool results larger than this many bytes get head+tail clamped. |
 | `CAPTURE_POSTGRES_DB` | `agentstack_capture` | Capture database dumped/restored by `scripts/backup.sh` and `scripts/restore.sh`. |
