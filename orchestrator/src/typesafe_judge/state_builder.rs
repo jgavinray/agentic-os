@@ -406,6 +406,53 @@ pub fn extract_reasoning_tail_from_sse(raw: &str, is_anthropic: bool, max_chars:
     }
 }
 
+/// Reasoning tail from a NON-STREAMING response value (swarm review): the
+/// SSE variant only sees streamed deltas, but reasoning models (glm205,
+/// glm53) put their work in `choices[0].message.reasoning_content` /
+/// `reasoning`, and Anthropic in `thinking` blocks — without this the
+/// judge evaluated an empty response and returned stalled/fail for every
+/// completed task. Filters `[agentic-os]` status ticks like the SSE path.
+pub fn extract_reasoning_tail_from_value(val: &Value, is_anthropic: bool, max_chars: usize) -> String {
+    let owned: Option<String> = if !is_anthropic {
+        val.pointer("/choices/0/message/reasoning_content")
+            .or_else(|| val.pointer("/choices/0/message/reasoning"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        // Concatenate all thinking blocks.
+        val.get("content")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                    .filter_map(|b| b.get("thinking").and_then(Value::as_str))
+                    .collect::<String>()
+            })
+    };
+    let Some(text) = owned else {
+        return String::new();
+    };
+    let text: &str = &text;
+    let mut reasoning = String::new();
+    for seg in text.split_inclusive('\n') {
+        if !seg.trim_start().starts_with(crate::live_status::AGENTIC_STATUS_PREFIX) {
+            reasoning.push_str(seg);
+        }
+    }
+    let total = reasoning.chars().count();
+    if total <= max_chars {
+        reasoning
+    } else {
+        let skip = total - max_chars;
+        let idx = reasoning
+            .char_indices()
+            .nth(skip)
+            .map_or(reasoning.len(), |(i, _)| i);
+        reasoning[idx..].to_string()
+    }
+}
+
 fn is_real_user_message(msg: &Value, is_anthropic: bool) -> bool {
     if msg.get("role").and_then(Value::as_str) != Some("user") {
         return false;

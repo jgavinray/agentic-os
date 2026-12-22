@@ -584,6 +584,7 @@ pub(crate) fn spawn_nonstreaming_post_turn_evaluation(
     val: &serde_json::Value,
     is_anthropic: bool,
     request_metadata: Option<&serde_json::Value>,
+    parsed_request_body: Option<&serde_json::Value>,
 ) {
     let Some(judge) = state.typesafe_judge.clone() else {
         return;
@@ -596,7 +597,18 @@ pub(crate) fn spawn_nonstreaming_post_turn_evaluation(
     } else {
         "chat/completions"
     };
-    let tool_outputs = crate::typesafe_judge::extract_recent_tool_outputs(None, is_anthropic);
+    // Swarm review: real tool outputs (not None) and the response's own
+    // reasoning tail — reasoning models keep their text in reasoning_content,
+    // so without this the judge evaluated an empty response.
+    let tool_outputs = crate::typesafe_judge::extract_recent_tool_outputs(
+        parsed_request_body,
+        is_anthropic,
+    );
+    let reasoning_tail = crate::typesafe_judge::extract_reasoning_tail_from_value(
+        val,
+        is_anthropic,
+        1200,
+    );
     let stop_reason = crate::trajectory::model_finish_reason(val);
     let fleet_meta = request_metadata.as_ref().and_then(|m| m.get("fleet_routing"));
     let backend_id = fleet_meta
@@ -634,7 +646,7 @@ pub(crate) fn spawn_nonstreaming_post_turn_evaluation(
                     endpoint,
                     user_content: &user_content,
                     assistant_content: &assistant_content,
-                    reasoning_tail: "",
+                    reasoning_tail: &reasoning_tail,
                     tool_outputs: &tool_outputs,
                     stop_reason: stop_reason.as_deref(),
                     backend_id: &backend_id,

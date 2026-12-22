@@ -31,8 +31,8 @@ pub use questions::{
 };
 pub use state_builder::{
     build_post_turn_state, build_pre_route_state, build_trajectory_review_state,
-    extract_reasoning_tail_from_sse, extract_recent_tool_outputs, redact_secrets,
-    should_invoke_pre_route,
+    extract_reasoning_tail_from_sse, extract_reasoning_tail_from_value,
+    extract_recent_tool_outputs, redact_secrets, should_invoke_pre_route,
 };
 pub use store::{init, insert_best_effort, TypeSafeJudgmentRecord};
 

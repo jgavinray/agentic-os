@@ -118,6 +118,7 @@ pub(crate) async fn handle_anthropic_non_streaming(
             trajectory,
             request_event_id,
             tool_results,
+            Some(&req),
         )
         .await;
     } else {
@@ -130,6 +131,7 @@ pub(crate) async fn handle_anthropic_non_streaming(
             &val,
             correlation_id,
             tool_results,
+            Some(&req),
         )
         .await;
     }
