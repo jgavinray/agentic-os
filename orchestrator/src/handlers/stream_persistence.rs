@@ -609,6 +609,18 @@ pub(crate) fn spawn_nonstreaming_post_turn_evaluation(
         is_anthropic,
         1200,
     );
+    // Reasoning models (glm205/glm53) put the actual output in
+    // reasoning_content with empty content. OpenJev judges only
+    // `assistant_response` — reasoning_excerpt alone is scored as
+    // "stalled" (verified by direct OpenJev probe), so the reasoning text
+    // doubles as the response when content is empty.
+    let assistant_content_owned: String;
+    let assistant_content = if assistant_content.trim().is_empty() && !reasoning_tail.is_empty() {
+        assistant_content_owned = reasoning_tail.clone();
+        assistant_content_owned.as_str()
+    } else {
+        assistant_content
+    };
     let stop_reason = crate::trajectory::model_finish_reason(val);
     let fleet_meta = request_metadata.as_ref().and_then(|m| m.get("fleet_routing"));
     let backend_id = fleet_meta
