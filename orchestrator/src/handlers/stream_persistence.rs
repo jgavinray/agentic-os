@@ -45,7 +45,8 @@ pub(crate) async fn persist_stream_loop_event(
         parent_event_id: request_event_id,
         trajectory_id: trajectory.map(|t| t.trajectory_id),
         attempt_index: trajectory.map(|t| t.attempt_index),
-        event_role: None,
+        // Same all-or-nothing lineage invariant as scope_drift_detected.
+        event_role: trajectory.map(|_| "tool_call".to_string()),
         task: None,
         error_type: Some(anomaly.kind.clone()),
         error_description: Some(anomaly.detail.clone()),
@@ -183,7 +184,12 @@ fn spawn_scope_drift_persistence(
             parent_event_id: None,
             trajectory_id,
             attempt_index: trajectory.map(|t| t.attempt_index),
-            event_role: None,
+            // Lineage fields are all-or-nothing (append_event_from_request):
+            // a drift event carrying trajectory_id + attempt_index must also
+            // carry its event_role, or the insert is rejected. Deploy-and-prove
+            // in the isolated sandbox caught this — no scope_drift_detected
+            // event ever persisted when trajectory context existed.
+            event_role: trajectory.map(|_| "tool_call".to_string()),
             task: Some(task),
             error_type: None,
             error_description: None,
@@ -283,7 +289,7 @@ fn spawn_tool_result_evaluation(
                     parent_event_id: None,
                     trajectory_id,
                     attempt_index: trajectory.map(|t| t.attempt_index),
-                    event_role: None,
+                    event_role: trajectory_id.as_ref().map(|_| "judgment".to_string()),
                     task: None,
                     error_type: None,
                     error_description: None,
