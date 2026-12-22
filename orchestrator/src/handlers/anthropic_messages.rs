@@ -318,6 +318,26 @@ pub async fn messages(
         }
     };
 
+    // Bounded-unblock bookkeeping (mirrors chat_completions): stamp the
+    // turn's routing outcome into the persisted signals so the next turn's
+    // parse_routing_state() sees the cooldown, streaks, and backend id.
+    if let Some(target) = fleet_target.as_ref() {
+        trajectory_signals.previous_backend_id = Some(target.backend.id.clone());
+        trajectory_signals.on_heavy = target.role == crate::fleet::FleetRole::Heavy;
+        if !trajectory_signals.on_heavy
+            && trajectory_signals.stepdown_cooldown_turns == 0
+            && target
+                .selection_reason
+                .contains("heavy_step_down")
+        {
+            trajectory_signals.stepdown_cooldown_turns =
+                crate::fleet::HEAVY_STEPDOWN_COOLDOWN_TURNS;
+        }
+        if target.selection_reason.contains("same_tier_peer_switch") {
+            trajectory_signals.peer_switch_tried = true;
+        }
+    }
+
     let (route, upstream_endpoint, effective_prefix_mode, sanitize_for_litellm, fleet_metadata) =
         if let Some(target) = fleet_target.as_ref() {
             let route = crate::litellm::RouteSelection {
