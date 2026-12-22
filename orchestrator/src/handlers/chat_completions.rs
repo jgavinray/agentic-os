@@ -557,7 +557,13 @@ pub async fn chat_completions(
     let scope_creep_nudge = if trajectory_signals.scope_creep_flagged
         || !trajectory_signals.drifted_paths.is_empty()
     {
-        let paths = trajectory_signals.drifted_paths[..5].join(", ");
+        let paths = trajectory_signals
+            .drifted_paths
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         Some(if trajectory_signals.drifted_paths.is_empty() {
             "[agentic-os] Scope check: your previous turn was flagged for scope creep. Stay strictly within the asked files/goal, do not modify or delete unrelated files, and revert any off-scope edits before finishing.".to_string()
         } else {
