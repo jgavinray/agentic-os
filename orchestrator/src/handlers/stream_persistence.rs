@@ -332,6 +332,16 @@ fn spawn_typesafe_post_turn_evaluation(
     );
     let reasoning_tail =
         crate::typesafe_judge::extract_reasoning_tail_from_sse(raw, is_anthropic, 1200);
+    // Reasoning models (glm205/glm53) put the actual output in
+    // reasoning_content with empty content; OpenJev judges only
+    // `assistant_response` (same as the non-streaming spawn — swarm review).
+    let assistant_content_owned: String;
+    let assistant_content = if assistant_content.trim().is_empty() && !reasoning_tail.is_empty() {
+        assistant_content_owned = reasoning_tail.clone();
+        assistant_content_owned.as_str()
+    } else {
+        assistant_content
+    };
     let stop_reason = crate::sse::optional_stop_reason_from_sse(raw);
     let fleet_meta = completion
         .request_metadata
