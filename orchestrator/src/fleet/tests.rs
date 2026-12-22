@@ -1541,6 +1541,46 @@ fn repeated_escalation_switches_between_sibling_heavy_backends() {
 }
 
 #[test]
+fn relaxed_tier_fallback_retains_prev_over_lower_tier_non_prev() {
+    // Pass C nesting (plan invariant 3): Heavy unavailable, prev-sticky is
+    // the sole Agent candidate. Role priority beats non-prev preference —
+    // retain prev at Agent (tier 2) rather than downgrading to a Coder/Fast
+    // non-prev backend solely to avoid prev.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("flash-fast", vec![FleetRole::Fast], None, true),
+        tier_test_backend("coder-a", vec![FleetRole::Coder], None, true),
+        tier_test_backend("agent-prev", vec![FleetRole::Agent], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "agent-prev", 0);
+
+    // agent-prev busy? No — it must be RETAINED. Occupy everything ABOVE
+    // Agent tier except agent-prev: no Heavy backend exists at all, so the
+    // tier floor (Heavy) has no candidates and Pass C runs. Within Agent,
+    // prev is the sole candidate, so prev is retained over the Coder/Fast
+    // non-prev alternatives.
+    let routed = tier_resolve(&router, tid, &stalled_signals());
+    assert_eq!(routed.backend.id, "agent-prev");
+    assert_eq!(routed.role, FleetRole::Heavy);
+}
+
+#[test]
+fn relaxed_tier_fallback_prefers_non_prev_sibling_within_role() {
+    // The other half of the flipped nesting: within the SAME fallback role,
+    // a non-prev sibling wins over prev (lateral escape preserved).
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("agent-a", vec![FleetRole::Agent], None, true),
+        tier_test_backend("agent-b", vec![FleetRole::Agent], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "agent-a", 0);
+    let routed = tier_resolve(&router, tid, &stalled_signals());
+    assert_eq!(routed.backend.id, "agent-b");
+}
+
+#[test]
 fn repeated_escalation_falls_back_when_sole_heavy_is_busy_or_unhealthy() {
     // Plan test 3: sole Heavy at max_in_flight 1 and occupied -> clean
     // fallback to Agent tier, not 429.

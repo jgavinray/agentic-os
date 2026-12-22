@@ -723,33 +723,46 @@ impl FleetRouter {
                     }
                 }
             }
-            // Pass C: relaxed tier floor, non-prev preferred. Used only when
-            // NO backend at the tier floor is healthy/compatible/under
-            // capacity — never preferred over staying at a higher fallback
-            // tier.
-            for allow_prev in allow_prev_passes {
-                for role in escalation.role.fallback_order() {
-                    let candidates: Vec<&BackendConfig> = enabled
-                        .iter()
-                        .copied()
-                        .filter(|backend| {
-                            backend.roles.contains(role)
-                                && self.is_healthy(&backend.id)
-                                && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
-                                && backend_fits_prompt(backend, estimated_tokens)
-                                && !backend.at_capacity(
-                                    in_flight.get(&backend.id).copied().unwrap_or(0),
-                                )
-                                && (allow_prev
-                                    || previous_sticky
-                                        .as_ref()
-                                        .is_none_or(|prev| &backend.id != prev))
-                        })
-                        .collect();
-                    if candidates.is_empty() {
-                        continue;
+            // Pass C: relaxed tier floor. Role priority beats non-prev
+            // preference (plan: flip the nesting) — prefer a non-prev
+            // sibling within each role, but never skip a higher fallback
+            // tier just to avoid previous_sticky (invariant 3). Reached only
+            // when NO tier-floor backend is healthy/compatible/under
+            // capacity.
+            for role in escalation.role.fallback_order() {
+                let candidates: Vec<&BackendConfig> = enabled
+                    .iter()
+                    .copied()
+                    .filter(|backend| {
+                        backend.roles.contains(role)
+                            && self.is_healthy(&backend.id)
+                            && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
+                            && backend_fits_prompt(backend, estimated_tokens)
+                            && !backend.at_capacity(
+                                in_flight.get(&backend.id).copied().unwrap_or(0),
+                            )
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                let pool: Vec<&BackendConfig> = match previous_sticky.as_ref() {
+                    Some(prev) => {
+                        let non_prev: Vec<&BackendConfig> = candidates
+                            .iter()
+                            .copied()
+                            .filter(|b| &b.id != prev)
+                            .collect();
+                        if non_prev.is_empty() {
+                            candidates
+                        } else {
+                            non_prev
+                        }
                     }
-                    if let Some(best) = candidates
+                    None => candidates,
+                };
+                {
+                    if let Some(best) = pool
                         .iter()
                         .copied()
                         .min_by(|a, b| {
