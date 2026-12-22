@@ -40,17 +40,21 @@ pub struct LoadSnapshot {
     pub prefill_rates: HashMap<String, f64>,
     /// Learned decode speed per backend id (tokens/sec).
     pub decode_rates: HashMap<String, f64>,
-    /// Concurrency per backend id (effective max_in_flight). Queued work
-    /// runs `concurrency`-wide, so the wait is work divided by this — not
-    /// serial (swarm review item 3).
+    /// Concurrency per backend id (effective max_in_flight).
     pub concurrency: HashMap<String, usize>,
+    /// Slots actually busy per backend id (active requests + reservations).
+    /// The wait for a NEW request is the time until a busy slot frees:
+    /// remaining queued work divided by the busy slots draining it — not by
+    /// max_in_flight (objective item 3: one queued request on a cap-3
+    /// backend must not look 3x faster than it is).
+    pub busy_slots: HashMap<String, usize>,
 }
 
 impl LoadSnapshot {
     /// Estimated seconds until this backend starts serving a NEW request:
     /// queued work divided by the backend's concurrency (up to
     /// `max_in_flight` requests run side by side), not serially.
-    fn wait_seconds(&self, backend_id: &str, tuning: &FleetTuning) -> f64 {
+    pub(crate) fn wait_seconds(&self, backend_id: &str, tuning: &FleetTuning) -> f64 {
         let Some((q_prefill, q_decode)) = self.queued_tokens.get(backend_id) else {
             return 0.0;
         };
@@ -64,7 +68,11 @@ impl LoadSnapshot {
             .get(backend_id)
             .copied()
             .unwrap_or(tuning.default_decode_rate);
-        let parallel = self.concurrency.get(backend_id).copied().unwrap_or(1).max(1) as f64;
+        // Objective item 3: divide by the slots ACTUALLY busy draining this
+        // work, not by max_in_flight. One queued request on a cap-3 backend
+        // frees its slot in work/1, not work/3.
+        let busy = self.busy_slots.get(backend_id).copied().unwrap_or(0);
+        let parallel = busy.max(1) as f64;
         (q_prefill / prefill_rate.max(1.0) + q_decode / decode_rate.max(1.0)) / parallel
     }
 
@@ -111,6 +119,7 @@ pub const DEFAULT_DECODE_RATE: f64 = 60.0;
 /// single-GPU local backends. Overridable via `FLEET_DEFAULT_PREFILL_RATE`.
 pub const DEFAULT_PREFILL_RATE: f64 = 2000.0;
 
+#[derive(Clone, Debug)]
 pub struct RouteRequest<'a> {
     pub requested_model: Option<&'a str>,
     /// True when the requested model is the orchestrator's DEFAULT_MODEL
@@ -263,6 +272,29 @@ impl FleetRouter {
             circuits: Arc::new(RwLock::new(HashMap::new())),
             tuning: FleetTuning::from_env(),
         }
+    }
+
+    /// The backend the DEFAULT_MODEL name resolves to: the backend whose
+    /// id/model/aliases match the default model name; if the name resolves
+    /// nowhere (stale DEFAULT_MODEL), the first configured backend stands in
+    /// (config order = operator priority).
+    pub fn default_backend_id(&self, default_model: &str) -> String {
+        self.backend_id_for_model(default_model)
+            .unwrap_or_else(|| self.config.backends[0].id.clone())
+    }
+
+    /// Backend a model name resolves to via id, model, or alias
+    /// (case-insensitive). None when no backend claims the name.
+    pub fn backend_id_for_model(&self, name: &str) -> Option<String> {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.config
+            .backends
+            .iter()
+            .find(|b| b.matches_model_name(needle))
+            .map(|b| b.id.clone())
     }
 
     /// Fleet config (backends, role output caps, risk profiles).
@@ -793,6 +825,12 @@ impl FleetRouter {
             });
         };
 
+        // Read the cached prefix BEFORE set_sticky overwrites the sticky
+        // entry with this request's prompt: kv_affinity_bonus returns the
+        // PREVIOUS turn's prompt tokens (the prefix the backend already
+        // holds). Reading after set_sticky made every sticky request ledger
+        // 0 uncached tokens (objective item 1: load must stay visible).
+        let cached_prefix_tokens = self.kv_affinity_bonus(trajectory_id, &selected.id);
         if let Some(tid) = trajectory_id {
             self.set_sticky(tid, &selected.id, estimated_tokens);
         }
@@ -817,7 +855,6 @@ impl FleetRouter {
             }
         }
 
-        let cached_prefix_tokens = self.kv_affinity_bonus(trajectory_id, &selected.id);
         Ok(Some(ResolvedTarget {
             backend: selected.clone(),
             prefix_mode,
@@ -903,14 +940,10 @@ impl FleetRouter {
     }
 }
 
-/// Retry-After with jitter (swarm review item 10): every rejected client
-/// getting the same value makes a swarm retry all at once and re-saturate
-/// in lockstep. Add 0–25% uniform jitter to spread the retries.
-fn retry_after_with_jitter(base_secs: u64) -> u64 {
-    let jitter = (base_secs as f64 * 0.25) as u64;
-    if jitter == 0 {
-        return base_secs;
-    }
+/// Objective item 4: flat 1–3 s jitter so a swarm rejected together does
+/// not retry in lockstep (a 0–25% relative jitter collapses to 0 for short
+/// waits, which is exactly when lockstep hurts).
+pub(crate) fn retry_after_with_jitter(base_secs: u64) -> u64 {
     // Cheap per-process jitter without pulling a rand dependency: mix the
     // nanosecond clock into a multiplicative hash.
     let nanos = std::time::SystemTime::now()
@@ -918,7 +951,7 @@ fn retry_after_with_jitter(base_secs: u64) -> u64 {
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
     let mixed = nanos.wrapping_mul(0x9E3779B97F4A7C15) >> 32;
-    base_secs + (mixed % (jitter + 1))
+    base_secs + 1 + (mixed % 3)
 }
 
 /// Expected output tokens used for scoring/ledgering this request: the

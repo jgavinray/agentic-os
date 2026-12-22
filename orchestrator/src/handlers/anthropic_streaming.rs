@@ -10,6 +10,7 @@ use crate::handlers_stream_persistence::{
 };
 use crate::live_status::{
     anthropic_sse_chunk_has_model_token, anthropic_sse_chunk_is_done,
+    anthropic_sse_chunk_text_tokens,
     format_anthropic_loop_abort_frames, format_anthropic_ping_heartbeat, ActiveRequestGuard,
     AnthropicStreamRewriter, StreamFeedbackMeta, AGENTIC_STATUS_PREFIX,
 };
@@ -90,6 +91,9 @@ pub(crate) async fn handle_streaming_anthropic(
         let mut watchdog = StreamLoopWatchdog::new();
         let mut tx_opt = Some(done_tx);
         let mut first_seen = false;
+        // Running text-token count for the streaming decode drain (objective
+        // item 3).
+        let mut decode_tokens_seen = 0usize;
         let mut first_token_at = None;
         let mut finalized = false;
         let mut last_visible_progress_at = std::time::Instant::now();
@@ -128,6 +132,11 @@ pub(crate) async fn handle_streaming_anthropic(
                             let saw_done = anthropic_sse_chunk_is_done(&b);
                             // Preserve raw upstream bytes for usage/persistence accounting.
                             if let Ok(mut g) = acc_clone.lock() { g.extend_from_slice(&b); }
+                            // Objective item 3: drain decode tokens from the
+                            // queue ledger as they stream, so concurrent
+                            // resolves see the queue shrinking.
+                            decode_tokens_seen += anthropic_sse_chunk_text_tokens(&b);
+                            live_guard.drain_decode_progress(decode_tokens_seen);
                             if let Some(detection) = watchdog.ingest_anthropic_sse_chunk(&b) {
                                 finalized = true;
                                 let anomaly = StreamLoopAnomaly {

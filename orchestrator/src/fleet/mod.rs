@@ -13,6 +13,6 @@ pub use config::{
 };
 pub use escalation::{evaluate_escalation, EscalationDecision, TrajectorySignals};
 pub use router::{
-    CapacityExhausted, FleetRouter, FleetTuning, KvGuardError, LoadSnapshot, ResolvedTarget,
-    RouteRequest,
+    CapacityExhausted, DEFAULT_PREFILL_RATE, FleetRouter, FleetTuning, KvGuardError, LoadSnapshot,
+    ResolvedTarget, RouteRequest,
 };

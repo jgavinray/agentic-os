@@ -10,6 +10,7 @@
 //! `decision_metadata->'orchestrator_queue_wait_ms'` and never counted against
 //! the per-call timeout.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -20,7 +21,10 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::startup::env as startup_env;
-use crate::typesafe_judge::decision::{decide_post_turn, decide_pre_route, SystemOneResponse};
+use crate::fleet::FleetRole;
+use crate::typesafe_judge::decision::{
+    decide_post_turn, decide_pre_route, PostTurnDecision, SystemOneResponse,
+};
 use crate::typesafe_judge::questions::{
     post_turn_questions, pre_route_questions, questions_sha256, POST_TURN_QUESTIONS_VERSION,
     PRE_ROUTE_QUESTIONS_VERSION,
@@ -155,10 +159,72 @@ struct OpenJevShadowCore {
     http: reqwest::Client,
 }
 
+/// Objective item 5: a pre-route role hint produced by the shadow judge,
+/// cached per trajectory. The FIRST turn of a conversation routes with the
+/// deterministic role while the background eval runs; later turns read this
+/// hint — routing is never blocked on the judge.
+#[derive(Clone, Debug)]
+pub struct RoleHint {
+    pub role: FleetRole,
+    pub probability: f64,
+    pub task_kind: Option<String>,
+    pub created_at: Instant,
+}
+
+/// Freshness window for role hints (objective item 5: ignore judgments from
+/// an earlier user turn). Env-overridable.
+pub fn role_hint_ttl_secs() -> u64 {
+    startup_env::parsed_env("JUDGE_ROLE_HINT_TTL_SECS", 600)
+}
+
+/// Objective item 5: a role hint steers routing only above this confidence
+/// (the decision gate's own margin, so the hint never fires on coin-flip
+/// classifications). Env-overridable.
+pub fn role_hint_min_prob() -> f64 {
+    startup_env::parsed_env("JUDGE_ROLE_HINT_MIN_PROB", 0.55)
+}
+
+/// Extract a role hint from a pre-route judgment record (objective item 5):
+/// the suggested role + its probability, only when both are present.
+fn role_hint_from_record(record: &TypeSafeJudgmentRecord) -> Option<RoleHint> {
+    let meta = record.decision_metadata.as_ref()?;
+    let role_str = meta.get("suggested_role")?.as_str()?;
+    let probability = meta.get("signals")?.get("task_kind_probability")?.as_f64()?;
+    let role = FleetRole::parse(role_str)?;
+    Some(RoleHint {
+        role,
+        probability,
+        task_kind: meta.get("task_kind").and_then(Value::as_str).map(str::to_string),
+        created_at: Instant::now(),
+    })
+}
+
+/// Map a post-turn judgment onto a simple verdict + reason (objective item
+/// 5b): pass / needs_retry / fail, so per-task outcomes are auditable.
+pub fn post_turn_verdict(dec: &PostTurnDecision) -> (&'static str, String) {
+    let accomplished = dec.request_accomplished.as_deref().unwrap_or("unknown");
+    let outcome = dec.turn_outcome.as_deref().unwrap_or("unknown");
+    let reason = format!("accomplished={accomplished} outcome={outcome}");
+    if dec.flag_unverified_completion {
+        return ("needs_retry", format!("unverified completion claim; {reason}"));
+    }
+    match accomplished {
+        // Labels come from the post-turn question criteria
+        // (accomplished / partial / not_accomplished), not yes/no.
+        "accomplished" => ("pass", reason),
+        "partial" => ("needs_retry", format!("partial; {reason}")),
+        "not_accomplished" => ("fail", reason),
+        _ => ("needs_retry", format!("unjudged; {reason}")),
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenJevShadowClient {
     core: Arc<OpenJevShadowCore>,
     queue_tx: Arc<OnceLock<mpsc::UnboundedSender<QueuedShadowEval>>>,
+    /// Role hints per trajectory, written by the shadow worker after each
+    /// pre-route eval, read by the handlers at route time (objective item 5).
+    role_hints: Arc<std::sync::RwLock<HashMap<Uuid, RoleHint>>>,
 }
 
 impl OpenJevShadowClient {
@@ -166,6 +232,33 @@ impl OpenJevShadowClient {
         Self {
             core: Arc::new(OpenJevShadowCore { config, http }),
             queue_tx: Arc::new(OnceLock::new()),
+            role_hints: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Objective item 5: read the cached role hint for a trajectory (None
+    /// when the shadow has not judged it yet, it is stale, or the hint is
+    /// below the confidence threshold).
+    pub fn role_hint(&self, trajectory_id: Uuid) -> Option<RoleHint> {
+        let guard = self.role_hints.read().ok()?;
+        let hint = guard.get(&trajectory_id)?;
+        if hint.created_at.elapsed().as_secs() > role_hint_ttl_secs() {
+            return None;
+        }
+        if hint.probability < role_hint_min_prob() {
+            return None;
+        }
+        Some(hint.clone())
+    }
+
+    fn record_role_hint(&self, trajectory_id: Uuid, hint: RoleHint) {
+        if let Ok(mut hints) = self.role_hints.write() {
+            // Bound the store: drop stale entries when it grows.
+            if hints.len() >= 4_096 {
+                let ttl = role_hint_ttl_secs();
+                hints.retain(|_, h| h.created_at.elapsed().as_secs() <= ttl);
+            }
+            hints.insert(trajectory_id, hint);
         }
     }
 
@@ -187,8 +280,32 @@ impl OpenJevShadowClient {
             // worker keeps ordering; bursts queue instead of losing samples.
             let (tx, rx) = mpsc::unbounded_channel();
             let core = Arc::clone(&self.core);
-            spawn_worker_with(core, rx, |pool, record| async move {
-                insert_best_effort(Some(&pool), record).await;
+            // Objective item 5: the worker records pre-route role hints so
+            // later turns of the same trajectory steer by the judge's
+            // classification (first turn routes deterministically).
+            let role_hints = Arc::clone(&self.role_hints);
+            spawn_worker_with(core, rx, move |pool, record| {
+                let role_hints = Arc::clone(&role_hints);
+                async move {
+                    if record.provider == OPENJEV_PROVIDER
+                        && record.phase == ShadowPhase::PreRoute.as_str()
+                        && record.error_message.is_none()
+                        && record.trajectory_id.is_some()
+                    {
+                        if let Some(hint) = role_hint_from_record(&record) {
+                            if let Some(tid) = record.trajectory_id {
+                                if let Ok(mut hints) = role_hints.write() {
+                                    if hints.len() >= 4_096 {
+                                        let ttl = role_hint_ttl_secs();
+                                        hints.retain(|_, h| h.created_at.elapsed().as_secs() <= ttl);
+                                    }
+                                    hints.insert(tid, hint);
+                                }
+                            }
+                        }
+                    }
+                    insert_best_effort(Some(&pool), record).await;
+                }
             });
             tx
         })
@@ -305,12 +422,20 @@ impl OpenJevShadowCore {
                                 "task_kind_probability": dec.task_kind_probability,
                                 "probabilities": dec.probabilities,
                                 "signals": dec.signals,
+                                // Objective item 5: the suggested role is the
+                                // steering signal — surfaced for the role-hint
+                                // store the router reads on later turns.
+                                "suggested_role": dec.signals.suggested_role.map(|r| r.as_str().to_string()),
                                 "turn_kind": ctx.state.get("turn_kind").and_then(Value::as_str).unwrap_or("fresh_user"),
                             }),
                         )
                     }
                     ShadowPhase::PostTurn => {
                         let dec = decide_post_turn(&parsed);
+                        // Objective item 5b: map the judgment onto a simple
+                        // verdict with a reason so outcomes are auditable
+                        // per task (pass / needs_retry / fail).
+                        let (verdict, reason) = post_turn_verdict(&dec);
                         (
                             dec.decision_taken,
                             json!({
@@ -322,6 +447,8 @@ impl OpenJevShadowCore {
                                 "flag_scope_creep": dec.flag_scope_creep,
                                 "request_accomplished": dec.request_accomplished,
                                 "request_accomplished_probability": dec.request_accomplished_probability,
+                                "verdict": verdict,
+                                "verdict_reason": reason,
                             }),
                         )
                     }

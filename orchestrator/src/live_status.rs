@@ -207,6 +207,7 @@ impl LiveStatusHub {
         estimated_prompt_tokens: Option<usize>,
         detail: Option<String>,
         queued: (f64, f64),
+        reservation: Option<&mut SlotReservation>,
     ) -> ActiveRequestGuard {
         let request_id = Uuid::new_v4();
         let entry = ActiveRequestEntry {
@@ -225,6 +226,15 @@ impl LiveStatusHub {
             first_token_at: None,
             queued,
         };
+        // Objective item 4: take over the reservation INSIDE begin_request
+        // so the slot is never double-counted and never released early.
+        // Removing the reservation and inserting the active entry happen
+        // back-to-back here with no await between them — closing the
+        // take_over/begin_request gap where a burst arriving between the two
+        // saw one slot too many.
+        if let Some(reservation) = reservation {
+            reservation.take_over();
+        }
         if let Ok(mut active) = self.active.write() {
             active.insert(request_id, entry);
         }
@@ -449,6 +459,64 @@ impl LiveStatusHub {
     }
 
     /// Remove a finished request's tokens from the backend's queue.
+    /// Objective item 3: non-streaming requests have no mid-flight signal,
+    /// so schedule the prefill drain for when prefill should be done
+    /// (prompt tokens / prefill rate). If the request finishes first,
+    /// finish_request's dequeue already zeroed the entry and this no-ops.
+    pub fn schedule_prefill_drain(&self, request_id: Uuid, prompt_tokens: usize) {
+        let Some(entry) = self
+            .active
+            .read()
+            .ok()
+            .and_then(|a| a.get(&request_id).cloned())
+        else {
+            return;
+        };
+        let Some(bid) = entry.backend_id.clone() else {
+            return;
+        };
+        let prefill_rate = self.prefill_rate(&bid).unwrap_or(crate::fleet::DEFAULT_PREFILL_RATE);
+        let delay_ms = ((prompt_tokens as f64 / prefill_rate.max(1.0)) * 1000.0).ceil() as u64;
+        let hub = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let Ok(mut active) = hub.active.write() else {
+                return;
+            };
+            let Some(entry) = active.get_mut(&request_id) else {
+                return;
+            };
+            if entry.queued.0 > 0.0 {
+                let drain = entry.queued.0 as usize;
+                hub.dequeue_tokens(&bid, drain, 0);
+                entry.queued.0 = 0.0;
+            }
+        });
+    }
+
+    /// Objective item 3: drain decode tokens from the queue ledger as they
+    /// stream. Called from the streaming loop with the running token count;
+    /// only the delta since the last call is dequeued.
+    fn drain_decode_progress(&self, request_id: Uuid, tokens_seen: usize) {
+        let Ok(mut active) = self.active.write() else {
+            return;
+        };
+        let Some(entry) = active.get_mut(&request_id) else {
+            return;
+        };
+        let Some(bid) = entry.backend_id.clone() else {
+            return;
+        };
+        let remaining = entry.queued.1;
+        let target = tokens_seen as f64;
+        if remaining <= 0.0 || target <= 0.0 {
+            return;
+        }
+        let drained = target.min(remaining);
+        self.dequeue_tokens(&bid, 0, drained as usize);
+        entry.queued.1 -= drained;
+    }
+
     pub fn dequeue_tokens(&self, backend_id: &str, prefill_tokens: usize, decode_tokens: usize) {
         if let Ok(mut queued) = self.queued_tokens.write() {
             if let Some(entry) = queued.get_mut(backend_id) {
@@ -477,12 +545,25 @@ impl LiveStatusHub {
                 .map(|r| r.clone())
                 .unwrap_or_default(),
             concurrency,
+            // Objective item 3: slots actually busy = active requests +
+            // reservations (in_flight_counts already sums both).
+            busy_slots: self.in_flight_counts(),
         }
     }
 
     /// Snapshot of queued (prefill, decode) token pairs per backend.
     pub fn queued_token_counts(&self) -> HashMap<String, (f64, f64)> {
         self.queued_tokens.read().map(|q| q.clone()).unwrap_or_default()
+    }
+
+    /// Learned or seeded prefill rate for a backend (tokens/sec); None when
+    /// nothing learned yet (callers fall back to the fleet default).
+    pub fn prefill_rate(&self, backend_id: &str) -> Option<f64> {
+        self.prefill_rates
+            .read()
+            .ok()?
+            .get(backend_id)
+            .copied()
     }
 
     /// Learned decode speed for a backend (tokens/sec), seeded at
@@ -637,6 +718,13 @@ impl ActiveRequestGuard {
 
     pub fn mark_first_token(&self) {
         self.hub.mark_first_token(self.request_id);
+    }
+
+    /// Objective item 3: remove decode tokens from the queue ledger as they
+    /// stream, not only at finish — concurrent resolves must see the queue
+    /// shrinking while generation runs.
+    pub fn drain_decode_progress(&self, tokens_seen: usize) {
+        self.hub.drain_decode_progress(self.request_id, tokens_seen);
     }
 
     pub fn prefill_rate(&self) -> Option<f64> {
@@ -835,6 +923,35 @@ pub fn format_openai_loop_abort_chunks(model: &str, notice: &str) -> Bytes {
 /// (`content`, `reasoning_content`, `reasoning`, or `tool_calls`) — ignoring
 /// empty role-only header frames like `delta: {"role": "assistant"}` that
 /// TensorFold/vLLM may flush while prompt prefill is still running.
+/// Approximate text tokens carried by one OpenAI SSE chunk (objective
+/// item 3: streaming decode drain). Same chars-per-token ratio as the
+/// prompt estimator.
+pub fn openai_sse_chunk_text_tokens(chunk: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(chunk);
+    let mut chars = 0usize;
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let Some(choices) = val.get("choices").and_then(Value::as_array) else {
+            continue;
+        };
+        for choice in choices {
+            if let Some(t) = choice.pointer("/delta/content").and_then(Value::as_str) {
+                chars += t.len();
+            }
+        }
+    }
+    chars.saturating_mul(2) / 7
+}
+
 pub fn openai_sse_chunk_has_model_token(chunk: &[u8]) -> bool {
     let text = String::from_utf8_lossy(chunk);
     for line in text.lines() {
@@ -903,20 +1020,33 @@ pub fn anthropic_sse_chunk_has_model_token(chunk: &[u8]) -> bool {
                 if val.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use") {
                     return true;
                 }
-                for key in ["/content_block/text", "/content_block/thinking"] {
-                    if val
-                        .pointer(key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    {
-                        return true;
-                    }
-                }
             }
             _ => {}
         }
     }
     false
+}
+
+/// Approximate text tokens carried by one Anthropic SSE chunk (objective
+/// item 3: streaming decode drain). Counts the delta text length / 3.5 —
+/// the same chars-per-token ratio the prompt estimator uses.
+pub fn anthropic_sse_chunk_text_tokens(chunk: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(chunk);
+    let mut chars = 0usize;
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) == Some("content_block_delta") {
+            if let Some(t) = val.pointer("/delta/text").and_then(Value::as_str) {
+                chars += t.len();
+            }
+        }
+    }
+    chars.saturating_mul(2) / 7
 }
 
 /// Returns true when an Anthropic SSE chunk contains `message_stop`.
@@ -1663,6 +1793,7 @@ mod tests {
             Some(12_000),
             None,
             (0.0, 0.0),
+            None,
         );
         assert_eq!(hub.snapshot(None).active_count, 1);
 
@@ -1698,6 +1829,7 @@ mod tests {
                 None,
                 None,
                 (0.0, 0.0),
+            None,
             );
             assert_eq!(hub.snapshot(None).active_count, 1);
         }

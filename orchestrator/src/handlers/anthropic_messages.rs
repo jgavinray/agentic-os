@@ -123,9 +123,18 @@ pub async fn messages(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
+    // Objective item 2: only a name resolving to a backend OTHER than the
+    // default backend is an explicit demand (see chat handler comment).
+    let default_backend_id = state.fleet.default_backend_id(&state.default_model);
+    let resolves_to_default = state
+        .fleet
+        .backend_id_for_model(model_raw)
+        .map(|bid| bid == default_backend_id)
+        .unwrap_or(false);
     let model_explicit = !model_raw.is_empty()
         && model_raw != "auto"
-        && !model_raw.eq_ignore_ascii_case(&state.default_model);
+        && !model_raw.eq_ignore_ascii_case(&state.default_model)
+        && !resolves_to_default;
     let model = if model_raw.is_empty() {
         state.default_model.clone()
     } else {
@@ -148,6 +157,20 @@ pub async fn messages(
             });
     let msg_loop = crate::loop_guard::detect_message_history_loop(&payload, true);
     trajectory_signals.merge_message_loop(&msg_loop);
+    // Objective item 5: judge role hint from an earlier turn of this
+    // trajectory steers role selection (map read, never on the critical
+    // path — see the chat handler comment).
+    if let Some(tid) = active_trajectory_id {
+        if let Some(hint) = state.typesafe_judge.as_ref().and_then(|j| j.role_hint(tid)) {
+            trajectory_signals.merge_judge_signals(
+                crate::typesafe_judge::JudgeEscalationSignals {
+                    suggested_role: Some(hint.role),
+                    task_kind_probability: Some(hint.probability),
+                    ..Default::default()
+                },
+            );
+        }
+    }
     if let Some(judge) = state.typesafe_judge.as_ref() {
         if judge.should_run_pre_route(&repo, &payload, true, &trajectory_signals) {
             match judge
@@ -611,9 +634,6 @@ pub async fn messages(
         .as_ref()
         .map(|r| r.queued())
         .unwrap_or((0.0, 0.0));
-    if let Some(reservation) = slot_reservation.as_mut() {
-        reservation.take_over();
-    }
     let live_guard = state.live_status.begin_request(
         &repo,
         &task,
@@ -626,7 +646,18 @@ pub async fn messages(
         feedback_meta.estimated_prompt_tokens,
         Some(route.selection_reason.clone()),
         reserved_queued,
+        slot_reservation.as_mut(),
     );
+
+    // Objective item 3: non-streaming requests drain prefill on a schedule
+    // (no mid-flight signal); streaming drains at first token.
+    if !is_stream {
+        if let Some(tokens) = feedback_meta.estimated_prompt_tokens {
+            state
+                .live_status
+                .schedule_prefill_drain(live_guard.request_id(), tokens);
+        }
+    }
 
     if is_stream {
         return handle_streaming_anthropic(
