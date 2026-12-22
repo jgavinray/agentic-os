@@ -14,6 +14,15 @@ const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
 const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_STICKY_ENTRIES: usize = 2048;
 
+/// Bounded-unblock rule 3a: clean Heavy turns required before stepping the
+/// trajectory back down to its base role. 1 = step down after the first
+/// progressing Heavy turn.
+pub const HEAVY_STEPDOWN_DWELL_TURNS: u32 = 1;
+/// Bounded-unblock rule 3c: turns after stepping down from Heavy during
+/// which re-escalation back to Heavy is suppressed (except degenerate
+/// loops >= 2).
+pub const HEAVY_STEPDOWN_COOLDOWN_TURNS: u32 = 2;
+
 #[derive(Clone, Debug)]
 struct StickyRoute {
     backend_id: String,
@@ -404,8 +413,61 @@ impl FleetRouter {
             judge_role,
         );
         let matched_profiles = self.config.matching_risk_profiles(req.user_content);
-        let escalation =
+        let mut escalation =
             evaluate_escalation(base_role, req.base_effort, req.signals, &matched_profiles);
+
+        // Bounded-unblock rule 3d (Heavy retry cap): two consecutive stalled
+        // Heavy turns — stop spinning on Heavy and do NOT bounce to Flash.
+        // Route one turn to Critic for diagnosis; the escalation reason
+        // carries the handoff marker so the receiving model knows its job.
+        if req.signals.consecutive_stalled_heavy_turns >= 2 {
+            escalation.role = FleetRole::Critic;
+            escalation.effort = escalation.effort.max(ReasoningEffort::High);
+            escalation.escalated = true;
+            escalation.break_sticky_affinity = true;
+            escalation.peer_switch = false;
+            escalation.reason = if escalation.reason.is_empty() {
+                "heavy_retry_cap_critic".to_string()
+            } else {
+                format!("{}+heavy_retry_cap_critic", escalation.reason)
+            };
+        }
+        // Bounded-unblock rule 3a (dwell step-down): a clean Heavy turn at
+        // or above the dwell threshold steps the trajectory back to its
+        // base role and starts the re-escalation cooldown, so the next
+        // minor blip cannot bounce straight back to Heavy (no ping-pong).
+        // Never step down on a stall (handled above: stalled turns keep the
+        // Heavy streak counters and stay on Heavy via Pass B).
+        else if req.signals.on_heavy
+            && req.signals.consecutive_clean_heavy_turns >= HEAVY_STEPDOWN_DWELL_TURNS
+        {
+            // The step-down target is the task's own role, not the judge's
+            // echo of the Heavy backend that just served. Re-derive the
+            // base without the judge role when it would pin Heavy.
+            let judge_role = req
+                .signals
+                .judge_signals
+                .as_ref()
+                .and_then(|j| j.suggested_role);
+            let stepdown_base = if judge_role == Some(FleetRole::Heavy) {
+                infer_base_role(
+                    req.requested_model,
+                    req.intent,
+                    req.recommended_route,
+                    None,
+                )
+            } else {
+                base_role
+            };
+            escalation.role = stepdown_base;
+            escalation.escalated = true;
+            escalation.break_sticky_affinity = false;
+            escalation.peer_switch = false;
+            escalation.reason = format!(
+                "heavy_step_down:cooldown={}",
+                HEAVY_STEPDOWN_COOLDOWN_TURNS
+            );
+        }
 
         let pin_score_for = |b: &BackendConfig| {
             let expected = (req
@@ -553,7 +615,7 @@ impl FleetRouter {
         } else {
             &[true]
         };
-        'primary: for &primary_allow_prev in allow_prev_passes {
+        'primary: for _primary_allow_prev in allow_prev_passes {
         for role in escalation.role.fallback_order() {
             if escalation.break_sticky_affinity
                 && escalation.escalated
@@ -562,6 +624,15 @@ impl FleetRouter {
                 // During upward escalation, try equal/higher tiers before falling back to lower tiers.
                 continue;
             }
+            // Bounded-unblock rule 2: a peer-switch turn must leave the
+            // failing backend — within the escalated tier, prefer a
+            // candidate other than previous_sticky even in Pass B.
+            let peer_passes: &[bool] = if escalation.peer_switch && previous_sticky.is_some() {
+                &[false, true]
+            } else {
+                allow_prev_passes
+            };
+            'peer: for &peer_allow_prev in peer_passes {
             let candidates: Vec<&BackendConfig> = enabled
                 .iter()
                 .copied()
@@ -572,6 +643,10 @@ impl FleetRouter {
                     if self.is_healthy(&backend.id)
                         && backend_supports_endpoint(backend, req.is_anthropic_endpoint)
                         && backend_fits_prompt(backend, estimated_tokens)
+                        && (peer_allow_prev
+                            || previous_sticky
+                                .as_ref()
+                                .is_none_or(|prev| &backend.id != prev))
                     {
                         if backend.at_capacity(in_flight.get(&backend.id).copied().unwrap_or(0)) {
                             // A multi-role backend is visited once per role in
@@ -601,7 +676,7 @@ impl FleetRouter {
             // RE-ADMITS previous_sticky at the same tier instead of letting
             // the loop `continue` and fall through to a lower tier — the old
             // behavior caused the 1-for-1 Heavy<->Flash ping-pong.
-            let pool: Vec<&BackendConfig> = if primary_allow_prev {
+            let pool: Vec<&BackendConfig> = if peer_allow_prev {
                 candidates
             } else if let Some(prev) = previous_sticky.as_ref() {
                 let non_prev: Vec<&BackendConfig> = candidates
@@ -612,7 +687,7 @@ impl FleetRouter {
                 if non_prev.is_empty() {
                     // Pass A left only previous_sticky: skip — Pass B
                     // re-admits it at the same tier.
-                    continue;
+                    continue 'peer;
                 }
                 non_prev
             } else {
@@ -657,12 +732,13 @@ impl FleetRouter {
             // previous_sticky at the escalated tier (it was the sole
             // tier-compatible candidate), surface it in selection_reason so
             // routing logs show the conversation stayed rather than bounced.
-            if !primary_allow_prev {
+            if !peer_allow_prev {
                 // Pass A escape.
             } else if previous_sticky.as_ref() == Some(&selected.id) {
                 sticky_preserved_at_tier = true;
             }
             break 'primary;
+        }
         }
         }
 

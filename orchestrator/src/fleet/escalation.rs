@@ -36,6 +36,40 @@ pub struct TrajectorySignals {
     /// Optional most recent failure signature for logging/metadata.
     pub last_failure_signature: Option<String>,
     /// Trailing consecutive post-turn judgments where the judge answered
+    /// True when the previous turn already ran on a Heavy backend: the
+    /// bounded-unblock policy caps re-escalation while a step-down cooldown
+    /// is active (see `evaluate_escalation`).
+    #[serde(default)]
+    pub on_heavy: bool,
+    /// Consecutive turns on a Heavy backend that progressed without stall,
+    /// tool-error streak, or `not_accomplished`. Drives the dwell step-down:
+    /// at `heavy_stepdown_dwell` clean turns the trajectory returns to its
+    /// base role.
+    #[serde(default)]
+    pub consecutive_clean_heavy_turns: u32,
+    /// Consecutive turns on a Heavy backend that stalled or failed. At
+    /// `heavy_retry_cap` the router stops spinning on Heavy and routes one
+    /// turn to Critic for diagnosis instead.
+    #[serde(default)]
+    pub consecutive_stalled_heavy_turns: u32,
+    /// Turns remaining after stepping down from Heavy during which
+    /// re-escalation back to Heavy is suppressed (except `degenerate_loops
+    /// >= 2`). Decremented by the caller each turn.
+    #[serde(default)]
+    pub stepdown_cooldown_turns: u32,
+    /// Backend id the previous turn was served by, when known. Lets the
+    /// router try a same-tier peer before promoting to Heavy.
+    #[serde(default)]
+    pub previous_backend_id: Option<String>,
+    /// True when a same-tier peer switch has already been tried for the
+    /// current failure streak: the next escalation may promote to Heavy.
+    #[serde(default)]
+    pub peer_switch_tried: bool,
+    /// True when the previous turn ran on a lower-tier backend (Coder or
+    /// Agent tier) and a same-tier peer exists to try before Heavy. The
+    /// parse layer sets this from fleet topology + served backend.
+    #[serde(default)]
+    pub lower_tier_backend: bool,
     /// `request_accomplished = "not_accomplished"`. Reset by any `accomplished`
     /// or `partial` judgment. Drives effort bump / tier escalation in
     /// `evaluate_escalation`.
@@ -44,6 +78,13 @@ pub struct TrajectorySignals {
 }
 
 impl TrajectorySignals {
+    /// Peer-switch eligibility (bounded-unblock rule 2): the failing turn
+    /// ran on a lower-tier backend and a peer switch has not been tried yet
+    /// for this failure streak.
+    pub fn peer_switch_eligible(&self) -> bool {
+        self.lower_tier_backend && !self.peer_switch_tried
+    }
+
     /// Merge signals inferred directly from the incoming request's `messages`
     /// history (for harnesses like `omp`/`pi` that do not post `/v1/validations`).
     pub fn merge_message_loop(&mut self, msg: &crate::loop_guard::MessageLoopSignals) {
@@ -93,6 +134,11 @@ pub struct EscalationDecision {
     pub role: FleetRole,
     pub effort: ReasoningEffort,
     pub escalated: bool,
+    /// Bounded-unblock rule 2: this turn should route to a healthy same-tier
+    /// peer instead of promoting further toward Heavy. The router consumes
+    /// this to prefer the peer backend; false when no peer applies.
+    #[serde(default)]
+    pub peer_switch: bool,
     /// True when the escalation warrants breaking sticky KV affinity to move
     /// to a heavier model tier or unstick from a looping backend.
     pub break_sticky_affinity: bool,
@@ -118,6 +164,9 @@ pub fn evaluate_escalation(
     let mut escalated = false;
     let mut break_sticky_affinity = false;
     let mut reasons: Vec<&'static str> = Vec::new();
+    // Set by any trigger below that wants a tier bump this turn; the
+    // peer-switch rule consumes it to decide between peer and promotion.
+    let mut tier_escalation_requested = false;
     let matched_names: Vec<String> = matched_profiles.iter().map(|p| p.name.clone()).collect();
     let mut risk_min_effort: Option<ReasoningEffort> = None;
 
@@ -139,16 +188,25 @@ pub fn evaluate_escalation(
         }
     }
 
+    // Bounded-unblock policy: every escalation in a single turn is capped at
+    // +1 tier over the base role, except `degenerate_loops >= 2` which may
+    // jump straight to Heavy. Additional triggers on the same turn may bump
+    // `ReasoningEffort`, never stack extra tier jumps. The clamp runs after
+    // all triggers below; `tier_capped` records that it fired so the reason
+    // string shows the cap instead of a silent clamp.
+    //
     // Closed-loop escalation: when the previous escalation tier itself
     // produced a stalled/errored turn, repeating the same tier is wasted
-    // compute — push one tier above the role the other signals would pick.
+    // compute — push one tier above the role the other signals would pick
+    // (still capped at +1 per turn).
     if signals.failed_escalation {
-        let next = role.escalate().escalate();
+        let next = role.escalate();
         if next != role {
             role = next;
         }
         break_sticky_affinity = true;
         escalated = true;
+        tier_escalation_requested = true;
         reasons.push("failed_escalation_tier_jump");
     }
     if signals.consecutive_validation_failures >= 3 {
@@ -163,6 +221,7 @@ pub fn evaluate_escalation(
             effort = effort.bump();
         }
         escalated = true;
+        tier_escalation_requested = true;
         reasons.push("validation_failure_streak_tier_escalation");
     } else if signals.consecutive_validation_failures == 2 {
         effort = effort.bump();
@@ -180,6 +239,7 @@ pub fn evaluate_escalation(
             effort = ReasoningEffort::High;
         }
         escalated = true;
+        tier_escalation_requested = true;
         reasons.push("policy_denial_tier_escalation");
     } else if signals.policy_denials == 1 {
         effort = effort.bump();
@@ -201,6 +261,7 @@ pub fn evaluate_escalation(
         if effort > effort_cap {
             effort = effort_cap;
         }
+        tier_escalation_requested = true;
         reasons.push("degenerate_loop_escalation");
     }
 
@@ -214,6 +275,7 @@ pub fn evaluate_escalation(
             effort = ReasoningEffort::High;
         }
         escalated = true;
+        tier_escalation_requested = true;
         reasons.push("repeated_tool_call_loop_escalation");
     }
 
@@ -229,6 +291,7 @@ pub fn evaluate_escalation(
             effort = effort.bump();
         }
         escalated = true;
+        tier_escalation_requested = true;
         reasons.push("consecutive_tool_error_escalation");
     } else if signals.consecutive_tool_errors == 2 {
         effort = effort.bump();
@@ -270,6 +333,7 @@ pub fn evaluate_escalation(
             }
             break_sticky_affinity = true;
             escalated = true;
+            tier_escalation_requested = true;
             reasons.push("typesafe_assistant_stalled");
         }
         if judge.user_dissatisfied && judge.tools_failing {
@@ -282,6 +346,7 @@ pub fn evaluate_escalation(
                 effort = ReasoningEffort::High;
             }
             escalated = true;
+            tier_escalation_requested = true;
             reasons.push("typesafe_dissatisfied_with_failing_tools");
         } else if judge.user_dissatisfied {
             effort = effort.bump();
@@ -296,6 +361,7 @@ pub fn evaluate_escalation(
             };
             break_sticky_affinity = true;
             escalated = true;
+            tier_escalation_requested = true;
             reasons.push("typesafe_unverified_completion_critic");
         }
     }
@@ -310,11 +376,69 @@ pub fn evaluate_escalation(
             effort = ReasoningEffort::High;
         }
         escalated = true;
+        tier_escalation_requested = true;
         reasons.push("not_accomplished_streak_tier_escalation");
     } else if signals.not_accomplished_streak == 1 {
         effort = effort.bump();
         escalated = true;
         reasons.push("not_accomplished_streak_effort_bump");
+    }
+
+    // Same-tier peer switch before Heavy promotion (bounded-unblock rule 2):
+    // the first tier escalation from a lower-tier backend (Coder/Agent) tries
+    // the healthy same-tier peer instead of promoting, when the peer has not
+    // already been tried for this failure streak. The router resolves the
+    // peer via `break_sticky_affinity`; the role stays at base + 0.
+    let peer_switch = signals.peer_switch_eligible()
+        && signals.failed_escalation == false
+        && tier_escalation_requested
+        && base_role.tier_rank() <= FleetRole::Agent.tier_rank();
+    if peer_switch {
+        // Spec rule 2: keep the SAME role on a peer switch — reset the
+        // stacked escalation so the router picks a same-tier peer (e.g.
+        // glm205 -> qwen4-35b), never a promotion. This also prevents an
+        // Agent base role from "peer switching" within the Heavy tier.
+        role = base_role;
+        reasons.push("same_tier_peer_switch");
+        escalated = true;
+        break_sticky_affinity = true;
+    }
+
+    // +1 tier per turn cap (bounded-unblock rule 1): multiple tier triggers
+    // in one turn may not stack past `base_role.escalate()`. Degenerate
+    // loops >= 2 are the one exempted direct jump to Heavy. The step-down
+    // cooldown (rule 3) suppresses re-escalation to Heavy entirely while
+    // active, for the same exception.
+    // Risk-profile floors are operator demands, not failure escalations:
+    // the +1 cap clamps only what the signal triggers raised, so the cap
+    // baseline is the risk-floor role when one was applied.
+    let floor_role = matched_profiles
+        .iter()
+        .filter_map(|p| p.min_role)
+        .max_by_key(|r| r.tier_rank())
+        .unwrap_or(base_role);
+    let tier_cap = floor_role.escalate();
+    let degenerate_jump = signals.degenerate_loops >= 2;
+    let cooldown_active = signals.stepdown_cooldown_turns > 0;
+    let mut tier_capped = false;
+    if cooldown_active && role.tier_rank() > tier_cap.tier_rank() && !degenerate_jump {
+        role = tier_cap;
+        tier_capped = true;
+        reasons.push("stepdown_cooldown_active");
+    } else if !degenerate_jump && role.tier_rank() > tier_cap.tier_rank() {
+        role = tier_cap;
+        tier_capped = true;
+        reasons.push("tier_jump_capped");
+    }
+    if tier_capped {
+        // A capped turn still counts as escalated (effort may have moved);
+        // the reason string carries the cap marker.
+        escalated = true;
+    } else if cooldown_active && tier_escalation_requested {
+        // A tier trigger fired during the cooldown but landed at or below
+        // the cap (e.g. Coder -> Agent): still mark the cooldown so the
+        // routing log shows re-escalation to Heavy is suppressed.
+        reasons.push("stepdown_cooldown_active");
     }
 
     reasons.dedup();
@@ -331,5 +455,6 @@ pub fn evaluate_escalation(
         break_sticky_affinity,
         reason,
         matched_risk_profiles: matched_names,
+        peer_switch,
     }
 }

@@ -344,6 +344,31 @@ pub async fn chat_completions(
         }
     };
 
+    // Bounded-unblock bookkeeping: stamp the turn's routing outcome into the
+    // signals that get persisted with the request event, so the next turn's
+    // parse_routing_state() sees the step-down cooldown, the Heavy streaks,
+    // and the served backend id. The router already applied step-down /
+    // retry-cap logic to the decision; this records it for the next turn.
+    if let Some(target) = fleet_target.as_ref() {
+        trajectory_signals.previous_backend_id = Some(target.backend.id.clone());
+        trajectory_signals.on_heavy = target.role == crate::fleet::FleetRole::Heavy;
+        if trajectory_signals.on_heavy {
+            // Streaks advance on the next turn's parse (stall vs clean is
+            // judged there from the turn outcome); here we only carry the
+            // counters through untouched.
+        } else if trajectory_signals.stepdown_cooldown_turns == 0
+            && target
+                .selection_reason
+                .contains("heavy_step_down")
+        {
+            trajectory_signals.stepdown_cooldown_turns =
+                crate::fleet::HEAVY_STEPDOWN_COOLDOWN_TURNS;
+        }
+        if target.selection_reason.contains("same_tier_peer_switch") {
+            trajectory_signals.peer_switch_tried = true;
+        }
+    }
+
     let (route, upstream_endpoint, effective_prefix_mode, fleet_metadata) =
         if let Some(target) = fleet_target.as_ref() {
             let route = crate::litellm::RouteSelection {

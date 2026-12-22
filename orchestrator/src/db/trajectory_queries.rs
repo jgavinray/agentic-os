@@ -215,7 +215,8 @@ pub async fn recent_trajectory_signals(
                        'tool_authorization_decision',
                        'stream_loop_detected',
                        'assistant_message',
-                       'typesafe_post_turn_judgment'
+                       'typesafe_post_turn_judgment',
+                       'user_message'
                    )
                  ORDER BY created_at DESC, id DESC
                  LIMIT 96",
@@ -236,7 +237,8 @@ pub async fn recent_trajectory_signals(
                        'tool_authorization_decision',
                        'stream_loop_detected',
                        'assistant_message',
-                       'typesafe_post_turn_judgment'
+                       'typesafe_post_turn_judgment',
+                       'user_message'
                    )
                  ORDER BY created_at DESC, id DESC
                  LIMIT 96",
@@ -259,6 +261,133 @@ pub async fn recent_trajectory_signals(
         result.is_ok(),
     );
     result
+}
+
+/// Bounded-unblock routing state (fleet escalation rules 1-3).
+///
+/// Events arrive newest-first. The most recent `user_message` event carries
+/// the previous turn's `fleet_routing` metadata (served backend, role,
+/// escalation reason, and the persisted `signals` snapshot with the
+/// cooldown/peer-switch counters). The most recent
+/// `typesafe_post_turn_judgment` event carries the previous turn's outcome
+/// (`turn_outcome`: stalled/errored vs progressed/completed), which decides
+/// whether the Heavy streak advances clean or stalled.
+///
+/// Absent fields default to 0/false, which keeps old trajectories on the
+/// legacy behavior.
+pub(crate) fn parse_routing_state(
+    events: &[(String, serde_json::Value)],
+) -> crate::fleet::TrajectorySignals {
+    let mut state = crate::fleet::TrajectorySignals::default();
+    let mut saw_request = false;
+    // Previous turn outcome, from the newest post-turn judgment at or after
+    // the request event. None = unknown (treated as clean for streak
+    // purposes only when the request itself is the newest event).
+    let mut turn_outcome: Option<String> = None;
+    for (event_type, metadata) in events {
+        if event_type == "typesafe_post_turn_judgment" && !saw_request {
+            if turn_outcome.is_none() {
+                turn_outcome = metadata
+                    .get("turn_outcome")
+                    .or_else(|| metadata.pointer("/payload/turn_outcome"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+            }
+        }
+        if event_type != "user_message" || saw_request {
+            continue;
+        }
+        saw_request = true;
+        let Some(fleet) = metadata
+            .get("fleet_routing")
+            .or_else(|| metadata.pointer("/payload/fleet_routing"))
+        else {
+            continue;
+        };
+        let role = fleet
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let backend_id = fleet
+            .get("backend_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let reason = fleet
+            .get("escalation_reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        // Counters carried in the persisted signals snapshot: the streaks
+        // count the turns BEFORE the one this request event describes, so
+        // seed from them and let the judgment outcome below advance them.
+        // Without this seeding a stalled streak maxes at 1 and the retry
+        // cap (>= 2) can never fire from parsed state.
+        if let Some(prev) = fleet.get("signals") {
+            if let Some(cd) = prev
+                .get("stepdown_cooldown_turns")
+                .and_then(serde_json::Value::as_u64)
+            {
+                // Decrement: the stamped turn already counted as one of the
+                // cooldown turns.
+                state.stepdown_cooldown_turns = cd.saturating_sub(1) as u32;
+            }
+            if prev
+                .get("peer_switch_tried")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                state.peer_switch_tried = true;
+            }
+            if let Some(n) = prev
+                .get("consecutive_clean_heavy_turns")
+                .and_then(serde_json::Value::as_u64)
+            {
+                state.consecutive_clean_heavy_turns = n as u32;
+            }
+            if let Some(n) = prev
+                .get("consecutive_stalled_heavy_turns")
+                .and_then(serde_json::Value::as_u64)
+            {
+                state.consecutive_stalled_heavy_turns = n as u32;
+            }
+        }
+        // Peer-switch bookkeeping: the previous turn's own routing reason
+        // records that a peer switch was already applied for this streak.
+        if reason.contains("same_tier_peer_switch") {
+            state.peer_switch_tried = true;
+        }
+        // Lower-tier detection: Coder/Agent roles are the lower tiers that
+        // get the peer-switch attempt before Heavy promotion.
+        state.lower_tier_backend = matches!(role, "coder" | "agent");
+        if !backend_id.is_empty() {
+            state.previous_backend_id = Some(backend_id.to_string());
+        }
+        // Heavy streaks: the served role of the previous turn plus its
+        // judged outcome. Unknown outcome counts as clean (the turn
+        // completed without a judgment event); a stalled/errored judgment
+        // advances the stalled streak.
+        if role == "heavy" {
+            state.on_heavy = true;
+            let stalled = matches!(
+                turn_outcome.as_deref(),
+                Some("stalled") | Some("errored")
+            );
+            if stalled {
+                state.consecutive_stalled_heavy_turns =
+                    state.consecutive_stalled_heavy_turns.saturating_add(1);
+                state.consecutive_clean_heavy_turns = 0;
+            } else {
+                state.consecutive_clean_heavy_turns =
+                    state.consecutive_clean_heavy_turns.saturating_add(1);
+                state.consecutive_stalled_heavy_turns = 0;
+            }
+        } else {
+            state.on_heavy = false;
+            state.consecutive_clean_heavy_turns = 0;
+            state.consecutive_stalled_heavy_turns = 0;
+        }
+        break;
+    }
+    state
 }
 
 pub(crate) fn parse_trajectory_signals(
@@ -426,6 +555,9 @@ pub(crate) fn parse_trajectory_signals(
         failed_escalation: signals_failed_escalation,
         last_failure_signature,
         not_accomplished_streak,
+        // Bounded-unblock state (rules 1-3) lives in the routing metadata of
+        // the request event one turn back; parse_routing_state() fills it.
+        ..parse_routing_state(events)
     }
 }
 

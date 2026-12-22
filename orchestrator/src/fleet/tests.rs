@@ -2016,3 +2016,279 @@ fn not_accomplished_streak_escalates_effort_and_tier() {
     assert!(r2.escalation.break_sticky_affinity);
     assert_eq!(r2.escalation.effort, ReasoningEffort::High);
 }
+
+// ---------- Bounded-unblock escalation policy (fleet escalation rules 1-3) ----------
+
+fn peer_switch_signals() -> TrajectorySignals {
+    // First stall on a lower-tier backend: assistant stalled, no prior peer
+    // switch, no failed escalation.
+    let mut s = TrajectorySignals::default();
+    s.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Coder),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    s.lower_tier_backend = true;
+    s.previous_backend_id = Some("coder-a".to_string());
+    s
+}
+
+#[test]
+fn multi_signal_turn_on_coder_caps_at_plus_one_tier() {
+    // Rule 1: validation streak (>=3), policy denials (>=2), tool errors
+    // (>=3), and a failed escalation all fire on the same turn from Coder —
+    // the role must cap at Agent (Coder.escalate()), never jump to Heavy.
+    let mut signals = TrajectorySignals {
+        consecutive_validation_failures: 3,
+        policy_denials: 2,
+        consecutive_tool_errors: 3,
+        failed_escalation: true,
+        ..Default::default()
+    };
+    signals.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Coder),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    let dec = evaluate_escalation(FleetRole::Coder, ReasoningEffort::Medium, &signals, &[]);
+    assert_eq!(dec.role, FleetRole::Agent, "reason was {}", dec.reason);
+    assert!(dec.reason.contains("tier_jump_capped"), "reason was {}", dec.reason);
+    // Effort still escalated even though the tier was capped.
+    assert_eq!(dec.effort, ReasoningEffort::Max);
+    assert!(dec.escalated);
+}
+
+#[test]
+fn first_stall_on_lower_tier_switches_to_same_tier_peer() {
+    // Rule 2: glm205 (coder) stalls with a healthy peer (qwen4-35b, also
+    // Coder) available — same tier, break sticky, no Heavy promotion.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("coder-a", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("coder-b", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("heavy", vec![FleetRole::Heavy], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "coder-a", 0);
+
+    let turn = tier_resolve(&router, tid, &peer_switch_signals());
+    assert_eq!(turn.backend.id, "coder-b", "reason was {}", turn.selection_reason);
+    // Spec rule 2: peer switch keeps the SAME role — no promotion.
+    assert_eq!(turn.role, FleetRole::Coder);
+    assert!(turn.escalation.peer_switch);
+    assert!(turn
+        .escalation
+        .reason
+        .contains("same_tier_peer_switch"));
+    assert!(turn.escalation.break_sticky_affinity);
+}
+
+#[test]
+fn second_failure_after_peer_switch_promotes_to_heavy() {
+    // Rule 2: the peer switch was already tried for this streak and the
+    // peer turn also failed (failed_escalation) — now promote to Heavy.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("coder-a", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("coder-b", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("heavy", vec![FleetRole::Heavy], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "coder-b", 0);
+
+    // The peer-switch turn served at Agent (base+1); the judge now sees the
+    // served role. This turn's failed_escalation escalates Agent -> Heavy —
+    // +1 from the served tier, within the cap.
+    let mut signals = peer_switch_signals();
+    signals.peer_switch_tried = true;
+    signals.failed_escalation = true;
+    signals.judge_signals = signals.judge_signals.take().map(|mut j| {
+        j.suggested_role = Some(FleetRole::Agent);
+        j
+    });
+    let turn = tier_resolve(&router, tid, &signals);
+    assert_eq!(turn.backend.id, "heavy");
+    assert_eq!(turn.role, FleetRole::Heavy);
+    assert!(!turn.escalation.peer_switch);
+    assert!(turn.escalation.break_sticky_affinity);
+}
+
+#[test]
+fn clean_heavy_turn_steps_down_and_activates_cooldown() {
+    // Rule 3a/3c: one clean Heavy turn steps back to the base role and
+    // starts a 2-turn cooldown; a minor blip during the cooldown may not
+    // bounce back to Heavy (no ping-pong).
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("coder", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("heavy", vec![FleetRole::Heavy], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "heavy", 0);
+
+    // Turn 1: clean turn on Heavy -> step down to base role.
+    let mut clean = TrajectorySignals::default();
+    clean.on_heavy = true;
+    clean.consecutive_clean_heavy_turns = 1;
+    let stepdown = tier_resolve(&router, tid, &clean);
+    assert_eq!(stepdown.role, FleetRole::Coder, "reason was {}", stepdown.selection_reason);
+    assert_eq!(stepdown.backend.id, "coder");
+    assert!(stepdown
+        .selection_reason
+        .contains("heavy_step_down"));
+    // The handler stamps the cooldown into the persisted signals; simulate
+    // that stamp for turn 2.
+    let mut cooldown_signals = TrajectorySignals::default();
+    cooldown_signals.stepdown_cooldown_turns = HEAVY_STEPDOWN_COOLDOWN_TURNS - 1;
+    // Turn 2: a tier trigger (3 validation failures) during the cooldown.
+    // The role may rise to Agent (within the cap) but the cooldown marker
+    // must show that re-escalation to Heavy is suppressed.
+    cooldown_signals.consecutive_validation_failures = 3;
+    let blip = evaluate_escalation(FleetRole::Coder, ReasoningEffort::Medium, &cooldown_signals, &[]);
+    assert_eq!(blip.role, FleetRole::Agent);
+    assert!(
+        blip.reason.contains("stepdown_cooldown_active"),
+        "reason was {}",
+        blip.reason
+    );
+    // A tier trigger fires (2 failures bump effort only) — but verify the
+    // cap holds even with a >=3 streak: role may not exceed Coder.escalate()
+    // while the cooldown suppresses Heavy.
+    let mut strong = cooldown_signals.clone();
+    strong.consecutive_validation_failures = 3;
+    strong.not_accomplished_streak = 2;
+    let capped = evaluate_escalation(FleetRole::Coder, ReasoningEffort::Medium, &strong, &[]);
+    assert_eq!(capped.role, FleetRole::Agent);
+    assert!(
+        capped.reason.contains("stepdown_cooldown_active"),
+        "reason was {}",
+        capped.reason
+    );
+}
+
+#[test]
+fn stalled_heavy_stays_then_critic_cap_on_second_stall() {
+    // Rule 3b/3d: stall #1 on Heavy stays on Heavy via Pass B (no
+    // Heavy->Flash eviction); stall #2 routes to Critic for diagnosis
+    // instead of spinning on Heavy or bouncing to Flash.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("flash", vec![FleetRole::Fast, FleetRole::Agent], None, true),
+        tier_test_backend("critic", vec![FleetRole::Critic], None, true),
+        tier_test_backend("heavy", vec![FleetRole::Heavy], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "heavy", 0);
+
+    // Turn 1: stalled Heavy turn #1 -> stays on Heavy (Pass B re-admits).
+    // Real stall signals: the judge reports assistant_stalled with the
+    // served Heavy role suggested.
+    let mut stall1 = stalled_signals();
+    stall1.judge_signals = Some(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Heavy),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    stall1.on_heavy = true;
+    stall1.consecutive_stalled_heavy_turns = 1;
+    stall1.consecutive_clean_heavy_turns = 0;
+    let turn1 = tier_resolve(&router, tid, &stall1);
+    assert_eq!(turn1.backend.id, "heavy", "reason was {}", turn1.selection_reason);
+    assert_eq!(turn1.role, FleetRole::Heavy);
+
+    // Turn 2: stalled Heavy turn #2 -> retry cap, route to Critic.
+    // (Staying on Heavy for turn 1 preserved the sticky KV — the existing
+    // repeated_stall test covers the cached_prefix_tokens assertion.)
+    let mut stall2 = stall1.clone();
+    stall2.consecutive_stalled_heavy_turns = 2;
+    let turn2 = tier_resolve(&router, tid, &stall2);
+    assert_eq!(turn2.backend.id, "critic", "reason was {}", turn2.selection_reason);
+    assert_eq!(turn2.role, FleetRole::Critic);
+    assert!(turn2
+        .escalation
+        .reason
+        .contains("heavy_retry_cap_critic"));
+    assert!(turn2.escalation.break_sticky_affinity);
+    assert_ne!(turn2.backend.id, "flash", "must not bounce to Flash");
+}
+
+#[test]
+fn bounded_unblock_multi_turn_lifecycle_trace() {
+    // Full lifecycle: glm205 stalls -> peer switch to qwen4-35b -> peer also
+    // stalls -> one Heavy unblock turn on glm53 -> clean turn steps down
+    // with cooldown -> blip during cooldown stays at the lower tier (no
+    // ping-pong) -> clean finish. Lower tiers do all the work; Heavy sees
+    // exactly one turn.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("glm205", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("qwen4-35b", vec![FleetRole::Coder, FleetRole::Agent], None, true),
+        tier_test_backend("glm53", vec![FleetRole::Heavy], Some(1), true),
+        tier_test_backend("dsv41-halo1", vec![FleetRole::Critic], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "glm205", 0);
+
+    let mut served: Vec<&str> = Vec::new();
+
+    // Turn 1: glm205 (Coder) stalls. Judge suggests Coder (its served role),
+    // assistant stalled. Peer available (qwen4-35b) -> same-tier switch.
+    let mut t1 = peer_switch_signals();
+    t1.judge_signals = Some(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Coder),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    let r1 = tier_resolve(&router, tid, &t1);
+    assert_eq!(r1.backend.id, "qwen4-35b", "t1 reason: {}", r1.selection_reason);
+    assert!(r1.escalation.reason.contains("same_tier_peer_switch"));
+    served.push("qwen4-35b");
+
+    // Turn 2: the peer turn also stalled (failed_escalation), served at
+    // Agent per the judge -> escalate one tier to Heavy.
+    let mut t2 = peer_switch_signals();
+    t2.peer_switch_tried = true;
+    t2.failed_escalation = true;
+    t2.judge_signals = Some(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Agent),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    let r2 = tier_resolve(&router, tid, &t2);
+    assert_eq!(r2.backend.id, "glm53", "t2 reason: {}", r2.selection_reason);
+    assert_eq!(r2.role, FleetRole::Heavy);
+    served.push("glm53");
+
+    // Turn 3: the Heavy turn unblocked the task (clean). One clean Heavy
+    // turn >= dwell (1) -> step down to base role with cooldown.
+    let mut t3 = TrajectorySignals::default();
+    t3.judge_signals = Some(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Heavy),
+        ..Default::default()
+    });
+    t3.on_heavy = true;
+    t3.consecutive_clean_heavy_turns = 1;
+    let r3 = tier_resolve(&router, tid, &t3);
+    assert!(r3.selection_reason.contains("heavy_step_down"), "t3 reason: {}", r3.selection_reason);
+    assert!(r3.role.tier_rank() < FleetRole::Heavy.tier_rank());
+    served.push("lower-tier");
+
+    // Turn 4: minor blip during the cooldown (validation streak). The
+    // cooldown suppresses re-escalation to Heavy — no ping-pong.
+    let mut t4 = TrajectorySignals::default();
+    t4.stepdown_cooldown_turns = HEAVY_STEPDOWN_COOLDOWN_TURNS - 1;
+    t4.consecutive_validation_failures = 3;
+    let r4 = tier_resolve(&router, tid, &t4);
+    assert_eq!(r4.role, FleetRole::Agent, "t4 reason: {}", r4.selection_reason);
+    assert!(r4.selection_reason.contains("stepdown_cooldown_active"), "t4 reason: {}", r4.selection_reason);
+    assert_ne!(r4.backend.id, "glm53");
+    served.push("lower-tier");
+
+    // Turn 5: clean turn at the lower tier finishes the task.
+    let r5 = tier_resolve(&router, tid, &TrajectorySignals::default());
+    assert_ne!(r5.backend.id, "glm53", "t5 reason: {}", r5.selection_reason);
+    served.push("lower-tier");
+
+    // Heavy served exactly one turn; the rest stayed on the lower tier.
+    assert_eq!(served.iter().filter(|&&b| b == "glm53").count(), 1);
+}
