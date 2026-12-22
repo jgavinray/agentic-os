@@ -15,6 +15,7 @@ pub(crate) async fn persist_anthropic_trajectory_response(
     session_id: &str,
     repo: &str,
     task: &str,
+    user_content: &str,
     assistant_content: &str,
     val: &Value,
     latency_ms: i64,
@@ -32,7 +33,7 @@ pub(crate) async fn persist_anthropic_trajectory_response(
         output_tokens,
         Some(latency_ms),
         crate::trajectory::model_finish_reason(val),
-        request_metadata,
+        request_metadata.clone(),
         context_pack_id,
         Some(trajectory),
     );
@@ -46,6 +47,21 @@ pub(crate) async fn persist_anthropic_trajectory_response(
         request_event_id,
     )
     .await;
+    // Objective item 5b: non-streaming completions get a post-turn judgment.
+    crate::handlers::stream_persistence::spawn_nonstreaming_post_turn_evaluation(
+        state,
+        Some(session_id),
+        Some(trajectory.trajectory_id),
+        Some(trajectory.attempt_index),
+        request_event_id,
+        Some(trajectory.trajectory_id),
+        repo,
+        user_content,
+        assistant_content,
+        val,
+        true,
+        request_metadata.as_ref(),
+    );
     capture_tool_results_background(
         state.as_ref().clone(),
         session_id.to_string(),
@@ -64,6 +80,7 @@ pub(crate) async fn persist_anthropic_exchange(
     task: &str,
     user_content: &str,
     assistant_content: &str,
+    val: &Value,
     correlation_id: Option<Uuid>,
     tool_results: Vec<crate::execution_feedback::CapturedToolResult>,
 ) {
@@ -79,6 +96,23 @@ pub(crate) async fn persist_anthropic_exchange(
                 None,
             )
             .await;
+            // Objective item 5b: judge no-session (exchange) completions too.
+            // No request_metadata here — routing identity comes from the
+            // exchange's correlation, not fleet_routing.
+            crate::handlers::stream_persistence::spawn_nonstreaming_post_turn_evaluation(
+                state,
+                None,
+                None,
+                None,
+                None,
+                correlation_id,
+                repo,
+                user_content,
+                assistant_content,
+                val,
+                true,
+                None,
+            );
             if let Some(correlation_id) = correlation_id {
                 capture_tool_results_background(
                     state.as_ref().clone(),

@@ -109,6 +109,7 @@ pub(crate) async fn handle_anthropic_non_streaming(
             session_id,
             &repo,
             &task,
+            &user_content,
             &assistant_content,
             &val,
             dispatch.latency_ms,
@@ -126,6 +127,7 @@ pub(crate) async fn handle_anthropic_non_streaming(
             &task,
             &user_content,
             &assistant_content,
+            &val,
             correlation_id,
             tool_results,
         )
