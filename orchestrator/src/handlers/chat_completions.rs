@@ -158,22 +158,27 @@ pub async fn chat_completions(
     // the confidence threshold or stale -> ignored). The judge never runs on
     // the critical path: the hint is a map read; the classification itself
     // ran in the background after the previous turn.
-    if let Some(tid) = active_trajectory_id {
-        if let Some(hint) = state.typesafe_judge.as_ref().and_then(|j| j.role_hint(tid)) {
-            trajectory_signals.merge_judge_signals(
-                crate::typesafe_judge::JudgeEscalationSignals {
-                    suggested_role: Some(hint.role),
-                    task_kind_probability: Some(hint.probability),
-                    ..Default::default()
-                },
-            );
-            tracing::debug!(
-                trajectory_id = %tid,
-                role = hint.role.as_str(),
-                probability = hint.probability,
-                "judge role hint applied to routing"
-            );
-        }
+    // Hint is keyed by session, not trajectory: a fresh user turn mints a
+    // new trajectory id, so a trajectory key would never survive turn 1
+    // (swarm review). The session id is the durable conversation key.
+    if let Some(hint) = state
+        .typesafe_judge
+        .as_ref()
+        .and_then(|j| j.role_hint(session_id.as_deref().unwrap_or("")))
+    {
+        trajectory_signals.merge_judge_signals(
+            crate::typesafe_judge::JudgeEscalationSignals {
+                suggested_role: Some(hint.role),
+                task_kind_probability: Some(hint.probability),
+                ..Default::default()
+            },
+        );
+        tracing::debug!(
+            session_id = session_id.as_deref().unwrap_or("unknown"),
+            role = hint.role.as_str(),
+            probability = hint.probability,
+            "judge role hint applied to routing"
+        );
     }
     if let Some(judge) = state.typesafe_judge.as_ref() {
         if judge.should_run_pre_route(&repo, &payload, false, &trajectory_signals) {

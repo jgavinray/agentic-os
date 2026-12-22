@@ -23,7 +23,7 @@ pub use openjev_shadow::{
     OpenJevShadowClient, OpenJevShadowConfig, RoleHint, ShadowEvalContext,
 };
 pub use questions::CHOICE_MIN_PROBABILITY;
-use questions::NOUL_YES_THRESHOLD;
+pub use questions::NOUL_YES_THRESHOLD;
 pub use questions::{
     post_turn_questions, pre_route_questions, questions_sha256, tool_result_questions,
     trajectory_review_questions, POST_TURN_QUESTIONS_VERSION, PRE_ROUTE_QUESTIONS_VERSION,
@@ -212,13 +212,14 @@ impl TypeSafeJudge {
         &self.config.model
     }
 
-    /// Objective item 5: cached pre-route role hint for a trajectory, from
+    /// Objective item 5: cached pre-route role hint for a session, from
     /// the OpenJev shadow worker (None when unjudged, stale, or below the
-    /// confidence threshold). Never blocks: it is a map read.
-    pub fn role_hint(&self, trajectory_id: Uuid) -> Option<crate::typesafe_judge::RoleHint> {
+    /// confidence threshold). Never blocks: it is a map read. Keyed by
+    /// session because fresh user turns mint fresh trajectory ids.
+    pub fn role_hint(&self, session_key: &str) -> Option<crate::typesafe_judge::RoleHint> {
         self.openjev_shadow
             .as_ref()
-            .and_then(|shadow| shadow.role_hint(trajectory_id))
+            .and_then(|shadow| shadow.role_hint(session_key))
     }
 
     pub fn openjev_shadow_url(&self) -> Option<&str> {

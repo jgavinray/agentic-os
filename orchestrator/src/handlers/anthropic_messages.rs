@@ -158,18 +158,21 @@ pub async fn messages(
     let msg_loop = crate::loop_guard::detect_message_history_loop(&payload, true);
     trajectory_signals.merge_message_loop(&msg_loop);
     // Objective item 5: judge role hint from an earlier turn of this
-    // trajectory steers role selection (map read, never on the critical
-    // path — see the chat handler comment).
-    if let Some(tid) = active_trajectory_id {
-        if let Some(hint) = state.typesafe_judge.as_ref().and_then(|j| j.role_hint(tid)) {
-            trajectory_signals.merge_judge_signals(
-                crate::typesafe_judge::JudgeEscalationSignals {
-                    suggested_role: Some(hint.role),
-                    task_kind_probability: Some(hint.probability),
-                    ..Default::default()
-                },
-            );
-        }
+    // session steers role selection (map read, never on the critical path
+    // — see the chat handler comment). Keyed by session, not trajectory:
+    // fresh user turns mint fresh trajectory ids.
+    if let Some(hint) = state
+        .typesafe_judge
+        .as_ref()
+        .and_then(|j| j.role_hint(session_id.as_deref().unwrap_or("")))
+    {
+        trajectory_signals.merge_judge_signals(
+            crate::typesafe_judge::JudgeEscalationSignals {
+                suggested_role: Some(hint.role),
+                task_kind_probability: Some(hint.probability),
+                ..Default::default()
+            },
+        );
     }
     if let Some(judge) = state.typesafe_judge.as_ref() {
         if judge.should_run_pre_route(&repo, &payload, true, &trajectory_signals) {

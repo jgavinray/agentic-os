@@ -1394,6 +1394,235 @@ fn degenerate_loop_and_repeated_tool_calls_break_sticky_affinity_off_dsv41() {
     assert!(tc_esc.escalation.break_sticky_affinity);
 }
 
+/// Minimal backend for the tier-eviction tests (fix-escalation-tier-eviction
+/// plan, section 5): id, roles, and optional in-flight cap.
+fn tier_test_backend(
+    id: &str,
+    roles: Vec<FleetRole>,
+    max_in_flight: Option<usize>,
+    supports_anthropic: bool,
+) -> BackendConfig {
+    BackendConfig {
+        id: id.to_string(),
+        kind: BackendKind::Vllm,
+        base_url: format!("http://{id}/v1"),
+        api_key: "local".to_string(),
+        model: format!("models/{id}"),
+        aliases: vec![],
+        family: None,
+        roles,
+        prefix_mode: Some(PrefixMode::Strict),
+        vllm_metrics_url: None,
+        max_model_len: None,
+        max_prompt_len_fraction: None,
+        kv_pool_tokens: None,
+        max_prompt_pool_fraction: None,
+        default_temperature: None,
+        min_temperature: None,
+        default_top_k: None,
+        max_top_k: None,
+        default_top_p: None,
+        default_presence_penalty: None,
+        max_output_tokens: None,
+        high_context_effort_threshold_tokens: None,
+        prefill_tokens_per_sec: None,
+        decode_tokens_per_sec: None,
+        max_in_flight,
+        supports_anthropic_messages: supports_anthropic,
+        enabled: true,
+    }
+}
+
+fn tier_test_fleet(backends: Vec<BackendConfig>) -> FleetConfig {
+    FleetConfig {
+        backends,
+        default_prefix_mode: Some(PrefixMode::Strict),
+        risk_profiles: vec![],
+        role_output_caps: std::collections::HashMap::new(),
+    }
+}
+
+fn stalled_signals() -> TrajectorySignals {
+    let mut s = TrajectorySignals::default();
+    s.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Agent),
+        assistant_stalled: true,
+        ..Default::default()
+    });
+    s
+}
+
+fn cleared_signals() -> TrajectorySignals {
+    let mut s = TrajectorySignals::default();
+    s.merge_judge_signals(crate::typesafe_judge::JudgeEscalationSignals {
+        suggested_role: Some(FleetRole::Agent),
+        ..Default::default()
+    });
+    s
+}
+
+fn tier_resolve(
+    router: &FleetRouter,
+    tid: Uuid,
+    signals: &TrajectorySignals,
+) -> ResolvedTarget {
+    let payload = json!({"messages": [{"role": "user", "content": "continue the task"}]});
+    router
+        .resolve(&RouteRequest {
+            is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content: "continue the task",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals,
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        })
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn repeated_stall_escalation_stays_on_sole_heavy_backend() {
+    // fix-escalation-tier-eviction plan test 1: Flash + sole Heavy.
+    // Turn 1 escalates Flash -> Heavy; turn 2 (still stalled) MUST stay on
+    // Heavy (no downgrade to evict prev); turn 3 (stall cleared) drops back.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("flash", vec![FleetRole::Fast, FleetRole::Agent], None, true),
+        tier_test_backend("heavy", vec![FleetRole::Heavy], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+
+    router.set_sticky(tid, "flash", 0);
+    let turn1 = tier_resolve(&router, tid, &stalled_signals());
+    assert_eq!(turn1.backend.id, "heavy");
+    assert_eq!(turn1.role, FleetRole::Heavy);
+
+    // Turn 2: sticky is now the sole Heavy — must stay, KV preserved.
+    let turn2 = tier_resolve(&router, tid, &stalled_signals());
+    assert_eq!(turn2.backend.id, "heavy");
+    assert_eq!(turn2.role, FleetRole::Heavy);
+    assert!(turn2.cached_prefix_tokens > 0, "KV cache must be preserved");
+
+    // Turn 3: stall cleared -> base role (Fast/Agent) off the Heavy tier.
+    let turn3 = tier_resolve(&router, tid, &cleared_signals());
+    assert_eq!(turn3.backend.id, "flash");
+    assert!(turn3.role.tier_rank() < FleetRole::Heavy.tier_rank());
+}
+
+#[test]
+fn repeated_escalation_switches_between_sibling_heavy_backends() {
+    // Plan test 2: two Heavy siblings — lateral escape preserves tier.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("flash", vec![FleetRole::Fast, FleetRole::Agent], None, true),
+        tier_test_backend("heavy-a", vec![FleetRole::Heavy], None, true),
+        tier_test_backend("heavy-b", vec![FleetRole::Heavy], None, true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+
+    router.set_sticky(tid, "flash", 0);
+    let turn1 = tier_resolve(&router, tid, &stalled_signals());
+    assert_eq!(turn1.role, FleetRole::Heavy);
+    let first_heavy = turn1.backend.id.clone();
+    assert!(first_heavy == "heavy-a" || first_heavy == "heavy-b");
+
+    // Turn 2: still stalled -> lateral sibling switch, no downgrade.
+    let turn2 = tier_resolve(&router, tid, &stalled_signals());
+    assert_eq!(turn2.role, FleetRole::Heavy);
+    assert_ne!(turn2.backend.id, first_heavy, "must switch laterally");
+    assert_ne!(turn2.backend.id, "flash", "must not downgrade");
+}
+
+#[test]
+fn repeated_escalation_falls_back_when_sole_heavy_is_busy_or_unhealthy() {
+    // Plan test 3: sole Heavy at max_in_flight 1 and occupied -> clean
+    // fallback to Agent tier, not 429.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("flash", vec![FleetRole::Fast, FleetRole::Agent], None, true),
+        tier_test_backend("heavy", vec![FleetRole::Heavy], Some(1), true),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "flash", 0);
+
+    // Heavy is occupied: its single slot is taken by another request.
+    let in_flight = [("heavy".to_string(), 1usize)].into_iter().collect();
+    let payload = json!({"messages": [{"role": "user", "content": "continue"}]});
+    let result = router.resolve_with_load(
+        &RouteRequest {
+            is_default_model: None,
+            expected_output_tokens: None,
+            load: Default::default(),
+            requested_model: Some("auto"),
+            explicit_backend_id: None,
+            trajectory_id: Some(tid),
+            user_content: "continue",
+            intent: Some(RequestIntent::Implement),
+            recommended_route: None,
+            base_effort: ReasoningEffort::Medium,
+            signals: &stalled_signals(),
+            payload: &payload,
+            is_anthropic_endpoint: false,
+        },
+        &in_flight,
+    );
+    let fallback = result.unwrap().unwrap();
+    assert_ne!(fallback.backend.id, "heavy");
+    // The escalated ROLE stays Heavy in the decision; a lower-tier BACKEND
+    // serves it when the Heavy backend is unavailable (plan invariant 4).
+    assert_eq!(fallback.backend.id, "flash");
+
+    // Unhealthy Heavy (circuit open) also falls back cleanly.
+    router.record_failure("heavy");
+    router.record_failure("heavy");
+    router.record_failure("heavy");
+    router.record_failure("heavy");
+    router.record_failure("heavy");
+    let unhealthy = tier_resolve(&router, tid, &stalled_signals());
+    assert_ne!(unhealthy.backend.id, "heavy");
+}
+
+#[test]
+fn repeated_escalation_anthropic_endpoint_skips_openai_only_heavy() {
+    // Plan test 4: Heavy does not support anthropic messages -> endpoint-
+    // compatible fallback, not the incompatible Heavy.
+    let cfg = tier_test_fleet(vec![
+        tier_test_backend("flash", vec![FleetRole::Fast, FleetRole::Agent], None, true),
+        tier_test_backend("heavy", vec![FleetRole::Heavy], None, false),
+    ]);
+    let router = FleetRouter::new(cfg, PrefixMode::Strict);
+    let tid = Uuid::new_v4();
+    router.set_sticky(tid, "flash", 0);
+
+    let payload = json!({"messages": [{"role": "user", "content": "continue"}]});
+    let result = router.resolve(&RouteRequest {
+        is_default_model: None,
+        expected_output_tokens: None,
+        load: Default::default(),
+        requested_model: Some("auto"),
+        explicit_backend_id: None,
+        trajectory_id: Some(tid),
+        user_content: "continue",
+        intent: Some(RequestIntent::Implement),
+        recommended_route: None,
+        base_effort: ReasoningEffort::Medium,
+        signals: &stalled_signals(),
+        payload: &payload,
+        is_anthropic_endpoint: true,
+    });
+    let routed = result.unwrap().unwrap();
+    // Endpoint-incompatible Heavy is never picked; the endpoint-compatible
+    // Flash backend serves the request (plan test 4).
+    assert_eq!(routed.backend.id, "flash");
+}
+
 #[test]
 fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
     let cfg = FleetConfig::from_json_str(include_str!("../../../fleet.json")).unwrap();
@@ -1436,6 +1665,9 @@ fn typesafe_judge_signals_drive_role_escalation_and_sticky_break() {
         .unwrap()
         .unwrap();
 
+    // fix-escalation-tier-eviction invariant 2: a lateral sibling at the
+    // escalated tier exists (qwen4 also advertises Agent), so Pass A escapes
+    // the stuck backend laterally — tier stays Agent, no downgrade.
     assert_eq!(escalated.backend.id, "tensorfold-qwen4-35b");
     assert_eq!(escalated.role, FleetRole::Agent);
     assert_eq!(escalated.effort, ReasoningEffort::High);
