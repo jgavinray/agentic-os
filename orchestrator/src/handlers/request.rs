@@ -6,6 +6,9 @@ pub(crate) struct HandlerRequestScope {
     pub namespace: String,
     pub repo: String,
     pub task: String,
+    /// Whether `x-agent-task` was explicitly declared by the caller (as opposed
+    /// to defaulting from `x-agent-id` or the orchestrator default task).
+    pub task_explicit: bool,
     /// Swarm identity: `x-agent-id` when the caller declares one. Sessions
     /// key on (repo, task=agent_id) so concurrent agents sharing an API key
     /// get isolated sessions, escalation signals, and trajectories.
@@ -43,19 +46,46 @@ impl HandlerRequestScope {
         // Swarm identity: with an agent id, the task defaults to the agent id
         // so sessions key on (repo, agent) — one agent's failures never
         // escalate or cut another agent's trajectory.
-        let task = headers
+        let explicit_task = headers
             .get("x-agent-task")
             .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let task_explicit = explicit_task.is_some();
+        let task = explicit_task
             .or_else(|| agent_id.clone())
             .unwrap_or_else(|| default_task.to_string());
         Self {
             namespace,
             repo,
             task,
+            task_explicit,
             agent_id,
             conversation_id,
         }
+    }
+
+    /// Derive the task key used for `agent_sessions` lookup/creation.
+    ///
+    /// - When the caller declares `x-conversation-id`, always isolate sessions
+    ///   per conversation so multiple conversations under the same agent/task
+    ///   do not leak escalation state into one another.
+    /// - When the caller omits both `x-agent-task` and `x-agent-id` (e.g.
+    ///   standalone interactive harnesses like `omp` or Claude Code), scope by
+    ///   the content-derived conversation sticky key so fresh windows and
+    ///   background helper calls (`<composer-prediction>`, title/summary) do
+    ///   not collide in the shared 4-hour default session.
+    /// - When the caller explicitly sets `x-agent-task` or `x-agent-id` without
+    ///   `x-conversation-id`, keep `self.task` unchanged so `/v1/validations`
+    ///   correlates by `(repo, task)`.
+    pub(crate) fn session_task_key(&self, conversation_sticky_key: Option<Uuid>) -> String {
+        if let Some(conv_key) = conversation_sticky_key {
+            if self.conversation_id.is_some() || (!self.task_explicit && self.agent_id.is_none()) {
+                return format!("{}:conv:{}", self.task, conv_key);
+            }
+        }
+        self.task.clone()
     }
 
     pub(crate) fn apply_to_capture(&self, capture: &mut crate::client_capture::RawHttpCapture) {
@@ -129,5 +159,58 @@ mod tests {
         let scope = HandlerRequestScope::from_headers(&h, "ns".to_string(), "engineering");
         assert_eq!(scope.agent_id, None);
         assert_eq!(scope.task, "engineering");
+        assert!(!scope.task_explicit);
+    }
+
+    #[test]
+    fn session_task_key_isolates_headerless_conversations() {
+        let scope = HandlerRequestScope::from_headers(&headers(&[]), "ns".to_string(), "engineering");
+        let conv_a = Uuid::new_v4();
+        let conv_b = Uuid::new_v4();
+        assert_eq!(
+            scope.session_task_key(Some(conv_a)),
+            format!("engineering:conv:{conv_a}")
+        );
+        assert_eq!(
+            scope.session_task_key(Some(conv_a)),
+            scope.session_task_key(Some(conv_a))
+        );
+        assert_ne!(
+            scope.session_task_key(Some(conv_a)),
+            scope.session_task_key(Some(conv_b))
+        );
+        assert_eq!(scope.session_task_key(None), "engineering");
+    }
+
+    #[test]
+    fn session_task_key_isolates_explicit_conversation_id_even_with_agent_or_task() {
+        let conv = Uuid::new_v4();
+        let h = headers(&[
+            ("x-agent-id", "worker-1"),
+            ("x-agent-task", "review"),
+            ("x-conversation-id", &conv.to_string()),
+        ]);
+        let scope = HandlerRequestScope::from_headers(&h, "ns".to_string(), "engineering");
+        assert!(scope.task_explicit);
+        assert_eq!(
+            scope.session_task_key(Some(conv)),
+            format!("review:conv:{conv}")
+        );
+    }
+
+    #[test]
+    fn session_task_key_preserves_explicit_task_or_agent_without_conversation_id() {
+        let conv_hash = Uuid::new_v4();
+
+        let h_task = headers(&[("x-agent-task", "ci-validation")]);
+        let scope_task = HandlerRequestScope::from_headers(&h_task, "ns".to_string(), "engineering");
+        assert!(scope_task.task_explicit);
+        assert_eq!(scope_task.session_task_key(Some(conv_hash)), "ci-validation");
+
+        let h_agent = headers(&[("x-agent-id", "agent-alpha")]);
+        let scope_agent =
+            HandlerRequestScope::from_headers(&h_agent, "ns".to_string(), "engineering");
+        assert!(!scope_agent.task_explicit);
+        assert_eq!(scope_agent.session_task_key(Some(conv_hash)), "agent-alpha");
     }
 }

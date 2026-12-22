@@ -137,7 +137,17 @@ pub async fn chat_completions(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    let session_id = find_or_create_capture_session(&state, &repo, &task).await;
+    // Swarm review item 9 + session isolation: compute the agent/conversation
+    // sticky key before session lookup so headerless clients (e.g. standalone
+    // `omp`) and distinct `x-conversation-id` flows get isolated sessions and
+    // do not inherit stale escalation signals from a shared 4-hour bucket.
+    let conversation_sticky_key = crate::proxy_support::agent_scoped_sticky_key(
+        scope.agent_id.as_deref(),
+        scope.conversation_id,
+        &payload,
+    );
+    let session_task = scope.session_task_key(conversation_sticky_key);
+    let session_id = find_or_create_capture_session(&state, &repo, &session_task).await;
     let (request_classification, mut request_policy) = classify_and_derive_request_policy(
         &repo,
         session_id.as_deref().unwrap_or("unknown"),
@@ -210,14 +220,7 @@ pub async fn chat_completions(
         }
     }
     let base_effort = crate::fleet::ReasoningEffort::from_local_policy(reasoning_selection.policy);
-    // Swarm review item 9: agent-scoped affinity key — parallel agents with
-    // the same opening prompt no longer share one sticky key.
-    let sticky_key = crate::proxy_support::agent_scoped_sticky_key(
-        scope.agent_id.as_deref(),
-        scope.conversation_id,
-        &payload,
-    )
-    .or(active_trajectory_id);
+    let sticky_key = conversation_sticky_key.or(active_trajectory_id);
     let in_flight = state.live_status.in_flight_counts();
     // Time-based routing (review items 2+5): snapshot the queued-token
     // ledger, learned rates, and per-backend concurrency so scoring sees
