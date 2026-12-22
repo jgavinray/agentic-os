@@ -139,7 +139,7 @@ fn anthropic_sse_skips_non_text_deltas() {
 }
 
 #[test]
-fn anthropic_sse_truncates_at_500_chars() {
+fn anthropic_sse_keeps_full_text_for_judge() {
     let chunk_text = "x".repeat(300);
     let make_line = |t: &str| {
         format!(
@@ -147,5 +147,6 @@ fn anthropic_sse_truncates_at_500_chars() {
         )
     };
     let raw = make_line(&chunk_text) + &make_line(&chunk_text);
-    assert_eq!(extract_assistant_from_anthropic_sse(&raw).len(), 500);
+    // No truncation: the judge needs the full response (swarm review).
+    assert_eq!(extract_assistant_from_anthropic_sse(&raw).len(), 600);
 }

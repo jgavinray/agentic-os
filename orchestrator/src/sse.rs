@@ -49,6 +49,8 @@ pub(crate) fn extract_token_usage_from_anthropic_sse(raw: &str) -> TokenUsage {
 }
 
 pub(crate) fn extract_assistant_from_anthropic_sse(raw: &str) -> String {
+    // No truncation: build_post_turn_state caps text itself; the judge
+    // needs the full response (swarm review).
     let mut content = String::new();
     for line in raw.lines() {
         let Some(data) = line.strip_prefix("data: ") else {
@@ -65,7 +67,7 @@ pub(crate) fn extract_assistant_from_anthropic_sse(raw: &str) -> String {
             }
         }
     }
-    content.chars().take(500).collect()
+    content
 }
 
 pub(crate) fn extract_assistant_from_sse(raw: &str) -> String {
