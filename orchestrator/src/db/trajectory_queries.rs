@@ -284,12 +284,18 @@ pub(crate) fn parse_routing_state(
     // the request event. None = unknown (treated as clean for streak
     // purposes only when the request itself is the newest event).
     let mut turn_outcome: Option<String> = None;
+    let mut request_accomplished: Option<String> = None;
     for (event_type, metadata) in events {
         if event_type == "typesafe_post_turn_judgment" && !saw_request {
             if turn_outcome.is_none() {
                 turn_outcome = metadata
                     .get("turn_outcome")
                     .or_else(|| metadata.pointer("/payload/turn_outcome"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                request_accomplished = metadata
+                    .get("request_accomplished")
+                    .or_else(|| metadata.pointer("/payload/request_accomplished"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
             }
@@ -361,24 +367,41 @@ pub(crate) fn parse_routing_state(
         if !backend_id.is_empty() {
             state.previous_backend_id = Some(backend_id.to_string());
         }
-        // Heavy streaks: the served role of the previous turn plus its
-        // judged outcome. Unknown outcome counts as clean (the turn
-        // completed without a judgment event); a stalled/errored judgment
-        // advances the stalled streak.
+        // Heavy streaks, tri-state per spec 3a/3b. Clean = progressed AND
+        // not not_accomplished. Stalled = stalled/errored, or failed per
+        // request_accomplished. Everything else (intermediate_tool_hop,
+        // unknown) advances neither streak: Heavy simply keeps the turn
+        // pending until a genuinely clean or stalled judgment arrives, so
+        // the dwell step-down never fires on a mid-work or unverified turn.
         if role == "heavy" {
             state.on_heavy = true;
-            let stalled = matches!(
-                turn_outcome.as_deref(),
-                Some("stalled") | Some("errored")
+            let outcome = turn_outcome.as_deref();
+            let accomplished = request_accomplished.as_deref();
+            let stalled = matches!(outcome, Some("stalled") | Some("errored"));
+            let failed = accomplished == Some("not_accomplished");
+            let progressed = matches!(
+                outcome,
+                Some("progressed") | Some("completed")
             );
+            let terminal = stalled || progressed;
             if stalled {
                 state.consecutive_stalled_heavy_turns =
                     state.consecutive_stalled_heavy_turns.saturating_add(1);
                 state.consecutive_clean_heavy_turns = 0;
-            } else {
+            } else if progressed && !failed {
                 state.consecutive_clean_heavy_turns =
                     state.consecutive_clean_heavy_turns.saturating_add(1);
                 state.consecutive_stalled_heavy_turns = 0;
+            } else if failed && terminal {
+                // Spec 3b: "stalled or failed" — a TERMINAL not_accomplished
+                // turn advances the stalled (retry-cap) streak. A mid-work
+                // intermediate_tool_hop judged not_accomplished is
+                // non-terminal and advances neither streak, matching the
+                // not_accomplished_streak_ignores_intermediate_tool_hop
+                // convention: it cannot trip the retry cap to Critic.
+                state.consecutive_stalled_heavy_turns =
+                    state.consecutive_stalled_heavy_turns.saturating_add(1);
+                state.consecutive_clean_heavy_turns = 0;
             }
         } else {
             state.on_heavy = false;
@@ -789,5 +812,95 @@ mod tests {
         )];
         let signals = parse_trajectory_signals(&events);
         assert_eq!(signals.not_accomplished_streak, 0);
+    }
+}
+
+#[cfg(test)]
+mod heavy_streak_tests {
+    use super::*;
+    use serde_json::json;
+
+    // Events arrive newest-first: the judgment for the previous turn, then
+    // the user_message whose fleet_routing served it.
+    fn heavy_events(
+        outcome: &str,
+        accomplished: &str,
+        signals: serde_json::Value,
+    ) -> Vec<(String, serde_json::Value)> {
+        vec![
+            (
+                "typesafe_post_turn_judgment".to_string(),
+                json!({
+                    "turn_outcome": outcome,
+                    "request_accomplished": accomplished,
+                }),
+            ),
+            (
+                "user_message".to_string(),
+                json!({
+                    "fleet_routing": {
+                        "role": "heavy",
+                        "backend_id": "glm53",
+                        "escalation_reason": "",
+                        "signals": signals,
+                    }
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn clean_heavy_turn_requires_progressed_and_accomplished() {
+        // Spec 3a: progressed + not_accomplished is NOT clean — no
+        // step-down eligibility from an unverified turn.
+        let events = heavy_events(
+            "progressed",
+            "not_accomplished",
+            json!({"consecutive_clean_heavy_turns": 0, "consecutive_stalled_heavy_turns": 0}),
+        );
+        let state = parse_routing_state(&events);
+        assert_eq!(state.consecutive_clean_heavy_turns, 0);
+        assert_eq!(state.consecutive_stalled_heavy_turns, 1);
+    }
+
+    #[test]
+    fn intermediate_tool_hop_not_accomplished_advances_neither_streak() {
+        // Mid-work Heavy turn judged not_accomplished: non-terminal, so it
+        // must not trip the retry cap to Critic nor count as clean.
+        let events = heavy_events(
+            "intermediate_tool_hop",
+            "not_accomplished",
+            json!({"consecutive_clean_heavy_turns": 0, "consecutive_stalled_heavy_turns": 1}),
+        );
+        let state = parse_routing_state(&events);
+        assert_eq!(state.consecutive_clean_heavy_turns, 0);
+        assert_eq!(state.consecutive_stalled_heavy_turns, 1);
+    }
+
+    #[test]
+    fn terminal_not_accomplished_heavy_turn_advances_stalled_streak() {
+        // Spec 3b: a terminal not_accomplished turn is a failure — the
+        // retry-cap streak advances from the seeded value.
+        let events = heavy_events(
+            "progressed",
+            "not_accomplished",
+            json!({"consecutive_clean_heavy_turns": 1, "consecutive_stalled_heavy_turns": 1}),
+        );
+        let state = parse_routing_state(&events);
+        assert_eq!(state.consecutive_stalled_heavy_turns, 2);
+        assert_eq!(state.consecutive_clean_heavy_turns, 0);
+    }
+
+    #[test]
+    fn stalled_heavy_streak_seeds_from_previous_turn() {
+        // Seeding check: two consecutive stalled Heavy turns reach 2 so the
+        // retry cap (>= 2) is reachable from parsed state.
+        let events = heavy_events(
+            "stalled",
+            "unjudged",
+            json!({"consecutive_clean_heavy_turns": 0, "consecutive_stalled_heavy_turns": 1}),
+        );
+        let state = parse_routing_state(&events);
+        assert_eq!(state.consecutive_stalled_heavy_turns, 2);
     }
 }
