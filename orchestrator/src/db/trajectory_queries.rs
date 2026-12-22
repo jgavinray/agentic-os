@@ -510,6 +510,7 @@ pub(crate) fn parse_trajectory_signals(
             // Turn boundary (events arrive newest-first): everything older
             // belongs to the previous turn or earlier — stop collecting.
             drift_collection_open = false;
+            continue;
         }
 
         if event_type == "typesafe_post_turn_judgment" {
@@ -602,7 +603,11 @@ pub(crate) fn parse_trajectory_signals(
             continue;
         }
 
-        if validation_streak_open {
+        if matches!(
+            event_type.as_str(),
+            "validation_result" | "test_result" | "compile_result" | "lint_result"
+        ) && validation_streak_open
+        {
             let passed = metadata
                 .get("success")
                 .or_else(|| metadata.get("pass"))
@@ -1210,5 +1215,41 @@ mod scope_creep_signal_tests {
         ];
         let signals = parse_trajectory_signals(&events);
         assert_eq!(signals.drifted_paths, vec!["x.rs".to_string()]);
+        assert_eq!(signals.consecutive_validation_failures, 0);
+    }
+
+    #[test]
+    fn user_messages_never_count_as_validation_failures() {
+        // Regression test: `user_message` events are fetched for turn boundaries
+        // and routing state and must not fall through to the validation-streak
+        // counter (which previously incremented consecutive_validation_failures
+        // on every turn).
+        let events = vec![
+            ("user_message".to_string(), json!({"fleet_routing": {}})),
+            ("assistant_message".to_string(), json!({"model_name": "m"})),
+            ("user_message".to_string(), json!({"fleet_routing": {}})),
+            ("assistant_message".to_string(), json!({"model_name": "m"})),
+            ("user_message".to_string(), json!({"fleet_routing": {}})),
+            ("user_message".to_string(), json!({"fleet_routing": {}})),
+            ("user_message".to_string(), json!({"fleet_routing": {}})),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.consecutive_validation_failures, 0);
+    }
+
+    #[test]
+    fn unknown_event_types_do_not_increment_validation_failures() {
+        // Defense in depth: only explicit validation event types may advance
+        // consecutive_validation_failures.
+        let events = vec![
+            ("future_diagnostic_event".to_string(), json!({"info": "x"})),
+            ("test_result".to_string(), json!({"success": false})),
+            ("user_message".to_string(), json!({"fleet_routing": {}})),
+            ("compile_result".to_string(), json!({"success": false})),
+            ("validation_result".to_string(), json!({"success": true})),
+            ("lint_result".to_string(), json!({"success": false})),
+        ];
+        let signals = parse_trajectory_signals(&events);
+        assert_eq!(signals.consecutive_validation_failures, 2);
     }
 }
